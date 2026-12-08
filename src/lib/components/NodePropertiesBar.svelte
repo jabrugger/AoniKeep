@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { vault } from '../stores/vault.svelte.js';
+	import type { VaultStore } from '../stores/vault.svelte.js';
 	import type { NodeMeta } from '../types.js';
 
-	let { node }: { node: NodeMeta } = $props();
+	let { vault, node }: { vault: VaultStore; node: NodeMeta } = $props();
 
 	let showStyleMenu = $state(false);
 

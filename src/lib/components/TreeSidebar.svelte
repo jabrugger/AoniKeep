@@ -1,8 +1,15 @@
 <script lang="ts">
-	import { vault } from '../stores/vault.svelte.js';
+	import type { VaultStore } from '../stores/vault.svelte.js';
 	import type { SortMode } from '../types.js';
 
-	let { onselect }: { onselect?: () => void } = $props();
+	interface Props {
+		vault: VaultStore;
+		containerName?: string;
+		containerIcon?: string;
+		onselect?: () => void;
+	}
+
+	let { vault, containerName = 'AoniKeep', containerIcon = '🌲', onselect }: Props = $props();
 
 	let draggedId = $state<string | null>(null);
 	let dropTargetId = $state<string | '__root__' | null>(null);
@@ -84,8 +91,8 @@
 <aside class="sidebar">
 	<div class="sidebar-top">
 		<div class="brand">
-			<span aria-hidden="true">🌲</span>
-			<strong>AoniKeep</strong>
+			<span aria-hidden="true">{containerIcon}</span>
+			<strong>{containerName}</strong>
 		</div>
 		<div class="top-actions">
 			<button

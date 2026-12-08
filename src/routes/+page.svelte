@@ -2,6 +2,8 @@
 	import { onMount } from 'svelte';
 	import '../app.css';
 	import AttachmentsStrip from '../lib/components/AttachmentsStrip.svelte';
+	import ContainerManagerModal from '../lib/components/ContainerManagerModal.svelte';
+	import ContainerTabBar from '../lib/components/ContainerTabBar.svelte';
 	import GlobalSearchModal from '../lib/components/GlobalSearchModal.svelte';
 	import NodeLinkModal from '../lib/components/NodeLinkModal.svelte';
 	import NodePropertiesBar from '../lib/components/NodePropertiesBar.svelte';
@@ -10,15 +12,17 @@
 	import VaultLockScreen from '../lib/components/VaultLockScreen.svelte';
 	import WysiwygEditor from '../lib/components/WysiwygEditor.svelte';
 	import type { GlobalSearchHit } from '../lib/search/globalSearch.js';
+	import { containers } from '../lib/stores/containers.svelte.js';
 	import { theme } from '../lib/stores/theme.svelte.js';
-	import { vault } from '../lib/stores/vault.svelte.js';
+	import type { VaultStore } from '../lib/stores/vault.svelte.js';
 	import { getBreadcrumb } from '../lib/tree/treeUtils.js';
 	import type { AttachmentMeta, NodeMeta } from '../lib/types.js';
 
 	let mobileSidebarOpen = $state(false);
 	let globalSearchOpen = $state(false);
+	let containerManagerOpen = $state(false);
 	let saveTimer: ReturnType<typeof setTimeout> | null = null;
-	let pendingSave: { id: string; content: string } | null = null;
+	let pendingSave: { store: VaultStore; id: string; content: string } | null = null;
 	let draftTitle = $state('');
 	let editorRef = $state<{
 		openFind: (
@@ -29,8 +33,11 @@
 
 	let nodeLinkResolver = $state<((node: NodeMeta | null) => void) | null>(null);
 
+	const activeVault = $derived(containers.activeVault);
+	const activeContainer = $derived(containers.activeContainer);
+
 	$effect(() => {
-		draftTitle = vault.selectedNode?.title ?? '';
+		draftTitle = activeVault?.selectedNode?.title ?? '';
 	});
 
 	function flushPendingSave() {
@@ -39,24 +46,29 @@
 			saveTimer = null;
 		}
 		if (pendingSave) {
-			const { id, content } = pendingSave;
+			const { store, id, content } = pendingSave;
 			pendingSave = null;
-			void vault.saveNodeContent(id, content);
+			void store.saveNodeContent(id, content);
 		}
 	}
 
 	onMount(() => {
 		theme.init();
-		void vault.init();
+		void containers.init();
 
 		if ('serviceWorker' in navigator && !('__TAURI_INTERNALS__' in window)) {
 			navigator.serviceWorker.register('/sw.js').catch(() => {});
 		}
 
-		const onActivity = () => vault.touchActivity();
+		const onActivity = () => containers.touchActiveActivity();
 		const onGlobalKeyDown = (e: KeyboardEvent) => {
 			const mod = e.ctrlKey || e.metaKey;
-			if (vault.status === 'unlocked' && mod && e.shiftKey && e.key.toLowerCase() === 'f') {
+			if (
+				containers.activeVault?.status === 'unlocked' &&
+				mod &&
+				e.shiftKey &&
+				e.key.toLowerCase() === 'f'
+			) {
 				e.preventDefault();
 				flushPendingSave();
 				globalSearchOpen = true;
@@ -75,18 +87,20 @@
 
 	function onTitleInput(value: string) {
 		draftTitle = value;
-		const id = vault.selectedNodeId;
-		if (!id) return;
-		void vault.updateNodeMeta(id, { title: value });
+		const store = activeVault;
+		const id = store?.selectedNodeId;
+		if (!store || !id) return;
+		void store.updateNodeMeta(id, { title: value });
 	}
 
 	function onEditorChange(content: string) {
-		const id = vault.selectedNodeId;
-		if (!id) return;
-		if (pendingSave && pendingSave.id !== id) {
+		const store = activeVault;
+		const id = store?.selectedNodeId;
+		if (!store || !id) return;
+		if (pendingSave && (pendingSave.store !== store || pendingSave.id !== id)) {
 			flushPendingSave();
 		}
-		pendingSave = { id, content };
+		pendingSave = { store, id, content };
 		if (saveTimer) clearTimeout(saveTimer);
 		saveTimer = setTimeout(() => {
 			flushPendingSave();
@@ -94,12 +108,14 @@
 	}
 
 	async function openInternalNode(targetNodeId: string) {
+		const store = activeVault;
+		if (!store) return;
 		flushPendingSave();
-		const trail = getBreadcrumb(vault.nodes, targetNodeId);
+		const trail = getBreadcrumb(store.nodes, targetNodeId);
 		for (let i = 0; i < trail.length - 1; i++) {
-			vault.expandNode(trail[i].id);
+			store.expandNode(trail[i].id);
 		}
-		await vault.selectNode(targetNodeId);
+		await store.selectNode(targetNodeId);
 	}
 
 	async function handleGlobalSearchHit(
@@ -126,21 +142,25 @@
 	}
 
 	async function handleUploadFile(file: File): Promise<AttachmentMeta | null> {
-		const id = vault.selectedNodeId;
-		if (!id) return null;
-		return vault.addAttachment(id, file);
+		const store = activeVault;
+		const id = store?.selectedNodeId;
+		if (!store || !id) return null;
+		return store.addAttachment(id, file);
 	}
 
 	async function handleOpenAttachment(att: AttachmentMeta) {
-		const url = await vault.getAttachmentObjectUrl(att.id);
+		const store = activeVault;
+		if (!store) return;
+		const url = await store.getAttachmentObjectUrl(att.id);
 		if (url) window.open(url, '_blank', 'noopener,noreferrer');
 	}
 
 	async function handleRemoveAttachment(att: AttachmentMeta) {
-		const id = vault.selectedNodeId;
-		if (!id) return;
+		const store = activeVault;
+		const id = store?.selectedNodeId;
+		if (!store || !id) return;
 		if (window.confirm(`¿Eliminar el adjunto "${att.name}"?`)) {
-			await vault.removeAttachment(id, att.id);
+			await store.removeAttachment(id, att.id);
 		}
 	}
 
@@ -151,146 +171,187 @@
 	}
 </script>
 
-{#if vault.status === 'loading'}
-	<div class="loading-screen">Cargando AoniKeep…</div>
-{:else if vault.status === 'uninitialized' || vault.status === 'locked'}
-	<VaultLockScreen />
-{:else}
-	<div class="workspace">
-		{#if mobileSidebarOpen}
-			<button
-				type="button"
-				class="backdrop"
-				aria-label="Cerrar menú lateral"
-				onclick={() => (mobileSidebarOpen = false)}></button>
-		{/if}
+<div class="app-shell">
+	<ContainerTabBar
+		onbeforechange={flushPendingSave}
+		onopenmanager={() => {
+			flushPendingSave();
+			containerManagerOpen = true;
+		}} />
 
-		<div class="sidebar-wrap" class:open={mobileSidebarOpen}>
-			<TreeSidebar
-				onselect={() => {
-					flushPendingSave();
-					mobileSidebarOpen = false;
-				}} />
-		</div>
+	<div class="app-body">
+		{#if !activeVault || activeVault.status === 'loading'}
+			<div class="loading-screen">Cargando AoniKeep…</div>
+		{:else if activeVault.status === 'uninitialized' || activeVault.status === 'locked'}
+			<VaultLockScreen
+				vault={activeVault}
+				containerName={activeContainer?.name ?? 'AoniKeep'}
+				containerIcon={activeContainer?.icon ?? '🌲'} />
+		{:else}
+			<div class="workspace">
+				{#if mobileSidebarOpen}
+					<button
+						type="button"
+						class="backdrop"
+						aria-label="Cerrar menú lateral"
+						onclick={() => (mobileSidebarOpen = false)}></button>
+				{/if}
 
-		<section class="main-pane">
-			<header class="topbar">
-				<button
-					type="button"
-					class="menu-btn"
-					aria-label="Abrir árbol de notas"
-					onclick={() => (mobileSidebarOpen = !mobileSidebarOpen)}>
-					☰
-				</button>
+				<div class="sidebar-wrap" class:open={mobileSidebarOpen}>
+					<TreeSidebar
+						vault={activeVault}
+						containerName={activeContainer?.name ?? 'AoniKeep'}
+						containerIcon={activeContainer?.icon ?? '🌲'}
+						onselect={() => {
+							flushPendingSave();
+							mobileSidebarOpen = false;
+						}} />
+				</div>
 
-				<nav class="breadcrumb" aria-label="Ruta del nodo">
-					{#each vault.selectedBreadcrumb as crumb, idx (crumb.id)}
-						{#if idx > 0}
-							<span class="sep">/</span>
-						{/if}
+				<section class="main-pane">
+					<header class="topbar">
 						<button
 							type="button"
-							class="crumb-btn"
-							onclick={() => void openInternalNode(crumb.id)}>
-							{crumb.title || 'Sin título'}
+							class="menu-btn"
+							aria-label="Abrir árbol de notas"
+							onclick={() => (mobileSidebarOpen = !mobileSidebarOpen)}>
+							☰
 						</button>
-					{/each}
-				</nav>
 
-				<div class="topbar-actions">
-					<button
-						type="button"
-						class="top-btn"
-						title="Buscar en todo el árbol (Ctrl+Shift+F)"
-						onclick={() => {
-							flushPendingSave();
-							globalSearchOpen = true;
-						}}>
-						🔍 Buscar
-					</button>
-					<button
-						type="button"
-						class="top-btn"
-						title={`Tema: ${theme.mode}`}
-						onclick={() => theme.cycle()}>
-						{themeIcon()}
-					</button>
-					<button
-						type="button"
-						class="top-btn"
-						title="Bloquear bóveda ahora"
-						onclick={() => {
-							flushPendingSave();
-							vault.lock();
-						}}>
-						🔒 Bloquear
-					</button>
-				</div>
-			</header>
+						<nav class="breadcrumb" aria-label="Ruta del nodo">
+							{#each activeVault.selectedBreadcrumb as crumb, idx (crumb.id)}
+								{#if idx > 0}
+									<span class="sep">/</span>
+								{/if}
+								<button
+									type="button"
+									class="crumb-btn"
+									onclick={() => void openInternalNode(crumb.id)}>
+									{crumb.title || 'Sin título'}
+								</button>
+							{/each}
+						</nav>
 
-			{#if !vault.selectedNode}
-				<div class="empty-editor">
-					<p>Seleccioná una nota del árbol o creá una nueva.</p>
-				</div>
-			{:else}
-				<NodePropertiesBar node={vault.selectedNode} />
+						<div class="topbar-actions">
+							<button
+								type="button"
+								class="top-btn"
+								title="Buscar en este contenedor (Ctrl+Shift+F)"
+								onclick={() => {
+									flushPendingSave();
+									globalSearchOpen = true;
+								}}>
+								🔍 Buscar
+							</button>
+							<button
+								type="button"
+								class="top-btn"
+								title={`Tema: ${theme.mode}`}
+								onclick={() => theme.cycle()}>
+								{themeIcon()}
+							</button>
+							<button
+								type="button"
+								class="top-btn"
+								title="Bloquear este contenedor"
+								onclick={() => {
+									flushPendingSave();
+									activeVault.lock();
+								}}>
+								🔒 Bloquear
+							</button>
+						</div>
+					</header>
 
-				{#if vault.isSelectedProtectedLocked}
-					<ProtectedGate nodeId={vault.selectedNode.id} title={vault.selectedNode.title} />
-				{:else}
-					<AttachmentsStrip
-						attachments={vault.selectedAttachments}
-						readOnly={vault.selectedNode.isReadOnly}
-						onopen={handleOpenAttachment}
-						onremove={handleRemoveAttachment} />
+					{#if !activeVault.selectedNode}
+						<div class="empty-editor">
+							<p>Seleccioná una nota del árbol o creá una nueva.</p>
+						</div>
+					{:else}
+						<NodePropertiesBar vault={activeVault} node={activeVault.selectedNode} />
 
-					<div class="editor-shell">
-						<input
-							class="title-input"
-							type="text"
-							value={draftTitle}
-							readonly={vault.selectedNode.isReadOnly}
-							placeholder="Título de la nota"
-							oninput={(e) => onTitleInput(e.currentTarget.value)} />
-
-						{#if vault.loadingBody}
-							<p class="loading-note">Descifrando nota…</p>
+						{#if activeVault.isSelectedProtectedLocked}
+							<ProtectedGate
+								vault={activeVault}
+								nodeId={activeVault.selectedNode.id}
+								title={activeVault.selectedNode.title} />
 						{:else}
-							<WysiwygEditor
-								bind:this={editorRef}
-								nodeId={vault.selectedNode.id}
-								value={vault.selectedBody?.content ?? ''}
-								readOnly={vault.selectedNode.isReadOnly}
-								onchange={onEditorChange}
-								onopennode={(targetId) => void openInternalNode(targetId)}
-								onrequestnodelink={requestNodeLink}
-								onuploadfile={handleUploadFile}
-								onresolveattachment={(attId) => vault.getAttachmentObjectUrl(attId)} />
+							<AttachmentsStrip
+								attachments={activeVault.selectedAttachments}
+								readOnly={activeVault.selectedNode.isReadOnly}
+								onopen={handleOpenAttachment}
+								onremove={handleRemoveAttachment} />
+
+							<div class="editor-shell">
+								<input
+									class="title-input"
+									type="text"
+									value={draftTitle}
+									readonly={activeVault.selectedNode.isReadOnly}
+									placeholder="Título de la nota"
+									oninput={(e) => onTitleInput(e.currentTarget.value)} />
+
+								{#if activeVault.loadingBody}
+									<p class="loading-note">Descifrando nota…</p>
+								{:else}
+									<WysiwygEditor
+										bind:this={editorRef}
+										nodeId={`${containers.activeId}:${activeVault.selectedNode.id}`}
+										value={activeVault.selectedBody?.content ?? ''}
+										readOnly={activeVault.selectedNode.isReadOnly}
+										onchange={onEditorChange}
+										onopennode={(targetId) => void openInternalNode(targetId)}
+										onrequestnodelink={requestNodeLink}
+										onuploadfile={handleUploadFile}
+										onresolveattachment={(attId) => activeVault.getAttachmentObjectUrl(attId)} />
+								{/if}
+							</div>
 						{/if}
-					</div>
-				{/if}
+					{/if}
+				</section>
+			</div>
+
+			{#if nodeLinkResolver}
+				<NodeLinkModal
+					nodes={activeVault.nodes}
+					currentNodeId={activeVault.selectedNodeId}
+					onpick={(node) => finishNodeLink(node)}
+					oncancel={() => finishNodeLink(null)} />
 			{/if}
-		</section>
+
+			{#if globalSearchOpen}
+				<GlobalSearchModal
+					vault={activeVault}
+					onselecthit={(hit, opts) => void handleGlobalSearchHit(hit, opts)}
+					onclose={() => (globalSearchOpen = false)} />
+			{/if}
+		{/if}
 	</div>
 
-	{#if nodeLinkResolver}
-		<NodeLinkModal
-			nodes={vault.nodes}
-			currentNodeId={vault.selectedNodeId}
-			onpick={(node) => finishNodeLink(node)}
-			oncancel={() => finishNodeLink(null)} />
+	{#if containerManagerOpen}
+		<ContainerManagerModal onclose={() => (containerManagerOpen = false)} />
 	{/if}
-
-	{#if globalSearchOpen}
-		<GlobalSearchModal
-			onselecthit={(hit, opts) => void handleGlobalSearchHit(hit, opts)}
-			onclose={() => (globalSearchOpen = false)} />
-	{/if}
-{/if}
+</div>
 
 <style>
-	.loading-screen {
+	.app-shell {
 		height: 100%;
+		width: 100%;
+		display: flex;
+		flex-direction: column;
+		overflow: hidden;
+	}
+
+	.app-body {
+		flex: 1;
+		min-height: 0;
+		width: 100%;
+		display: flex;
+		overflow: hidden;
+	}
+
+	.loading-screen {
+		flex: 1;
 		display: grid;
 		place-items: center;
 		color: var(--fg-secondary);
@@ -434,7 +495,7 @@
 		}
 		.sidebar-wrap {
 			position: fixed;
-			top: 0;
+			top: 36px;
 			bottom: 0;
 			left: 0;
 			z-index: 30;
@@ -447,7 +508,7 @@
 		.backdrop {
 			display: block;
 			position: fixed;
-			inset: 0;
+			inset: 36px 0 0 0;
 			z-index: 20;
 			background: rgba(0, 0, 0, 0.45);
 			border: none;

@@ -1,5 +1,13 @@
 <script lang="ts">
-	import { vault } from '../stores/vault.svelte.js';
+	import type { VaultStore } from '../stores/vault.svelte.js';
+
+	interface Props {
+		vault: VaultStore;
+		containerName?: string;
+		containerIcon?: string;
+	}
+
+	let { vault, containerName = 'AoniKeep', containerIcon = '🌲' }: Props = $props();
 
 	let password = $state('');
 	let confirmPassword = $state('');
@@ -46,13 +54,13 @@
 <main class="lock-shell">
 	<section class="lock-card">
 		<header class="lock-header">
-			<div class="logo" aria-hidden="true">🌲</div>
-			<h1>AoniKeep</h1>
+			<div class="logo" aria-hidden="true">{containerIcon}</div>
+			<h1>{containerName}</h1>
 			<p class="subtitle">
 				{#if isSetup}
-					Creá tu bóveda cifrada E2EE local. Tu clave maestra nunca se guarda ni sale de tu dispositivo.
+					Creá la bóveda cifrada E2EE para este contenedor. Su clave maestra es independiente y nunca sale de tu dispositivo.
 				{:else}
-					Ingresá tu clave maestra para descifrar tus notas.
+					Ingresá la clave maestra de <strong>{containerName}</strong> para descifrar sus notas.
 				{/if}
 			</p>
 		</header>

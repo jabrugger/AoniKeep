@@ -1,7 +1,7 @@
 <script lang="ts">
-	import { vault } from '../stores/vault.svelte.js';
+	import type { VaultStore } from '../stores/vault.svelte.js';
 
-	let { nodeId, title }: { nodeId: string; title: string } = $props();
+	let { vault, nodeId, title }: { vault: VaultStore; nodeId: string; title: string } = $props();
 
 	let secret = $state('');
 	let busy = $state(false);

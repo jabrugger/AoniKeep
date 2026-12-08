@@ -6,9 +6,10 @@
 		type GlobalSearchHit,
 		type GlobalSearchScope,
 	} from '../search/globalSearch.js';
-	import { vault } from '../stores/vault.svelte.js';
+	import type { VaultStore } from '../stores/vault.svelte.js';
 
 	interface Props {
+		vault: VaultStore;
 		onselecthit: (
 			hit: GlobalSearchHit,
 			searchOpts: { query: string; matchCase: boolean; wholeWord: boolean; useRegex: boolean },
@@ -16,7 +17,7 @@
 		onclose: () => void;
 	}
 
-	let { onselecthit, onclose }: Props = $props();
+	let { vault, onselecthit, onclose }: Props = $props();
 
 	let query = $state('');
 	let scope = $state<GlobalSearchScope>('all');
