@@ -142,7 +142,7 @@
 						class="mode-btn"
 						class:active={mode === 'link'}
 						onclick={() => (mode = 'link')}>
-						☁️ Vincular desde Google Drive
+						☁️ Abrir desde Google Drive
 					</button>
 				</div>
 			</div>
@@ -218,7 +218,7 @@
 
 				<div class="link-actions">
 					<button type="submit" class="primary-btn" disabled={linking}>
-						{linking ? 'Vinculando y descargando…' : '☁️ Vincular y abrir'}
+						{linking ? 'Abriendo y descargando…' : '☁️ Abrir desde Drive'}
 					</button>
 					<button
 						type="button"
