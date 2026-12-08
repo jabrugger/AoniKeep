@@ -1,0 +1,33 @@
+{
+  "name": "aonikeep",
+  "version": "0.1.0",
+  "description": "Offline-first E2EE hierarchical note app inspired by CherryTree, Standard Notes and Joplin",
+  "type": "module",
+  "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@sveltejs/kit": "^3.1.0",
+    "@tauri-apps/api": "^2",
+    "idb": "^8.0.3",
+    "svelte": "^5.57.2"
+  },
+  "devDependencies": {
+    "@sveltejs/adapter-static": "^4.0.0",
+    "@sveltejs/vite-plugin-svelte": "^7.3.1",
+    "@tauri-apps/cli": "^2.11.4",
+    "@types/node": "^26.2.0",
+    "fake-indexeddb": "^6.2.2",
+    "jsdom": "^30.0.1",
+    "svelte-check": "^4.7.5",
+    "typescript": "^6.0.3",
+    "vite": "^8.3.5",
+    "vitest": "^4.1.12"
+  }
+}

@@ -1,0 +1,379 @@
+<script lang="ts">
+	import { vault } from '../stores/vault.svelte.js';
+	import type { SortMode } from '../types.js';
+
+	let { onselect }: { onselect?: () => void } = $props();
+
+	let draggedId = $state<string | null>(null);
+	let dropTargetId = $state<string | '__root__' | null>(null);
+
+	function cycleSort() {
+		const order: SortMode[] = ['manual', 'alpha-asc', 'alpha-desc'];
+		const next = order[(order.indexOf(vault.sortMode) + 1) % order.length];
+		vault.sortMode = next;
+	}
+
+	function sortLabel(mode: SortMode): string {
+		if (mode === 'alpha-asc') return 'A→Z';
+		if (mode === 'alpha-desc') return 'Z→A';
+		return 'Manual';
+	}
+
+	async function addRootNode() {
+		const node = await vault.createNode(null, 'Nueva nota');
+		await vault.selectNode(node.id);
+		onselect?.();
+	}
+
+	async function addChildNode(parentId: string, e?: MouseEvent) {
+		e?.stopPropagation();
+		const node = await vault.createNode(parentId, 'Sub-nota');
+		await vault.selectNode(node.id);
+		onselect?.();
+	}
+
+	async function handleSelect(id: string) {
+		await vault.selectNode(id);
+		onselect?.();
+	}
+
+	function onDragStart(id: string, e: DragEvent) {
+		draggedId = id;
+		e.dataTransfer?.setData('text/plain', id);
+		if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+	}
+
+	function onDragOverNode(id: string, e: DragEvent) {
+		if (!draggedId || draggedId === id) return;
+		e.preventDefault();
+		dropTargetId = id;
+	}
+
+	async function onDropOnNode(targetId: string, e: DragEvent) {
+		e.preventDefault();
+		const sourceId = draggedId ?? e.dataTransfer?.getData('text/plain');
+		draggedId = null;
+		dropTargetId = null;
+		if (!sourceId || sourceId === targetId) return;
+		const childCount = vault.nodes.filter((n) => n.parentId === targetId).length;
+		await vault.moveNode(sourceId, targetId, childCount);
+	}
+
+	function onDragOverRoot(e: DragEvent) {
+		if (!draggedId) return;
+		e.preventDefault();
+		dropTargetId = '__root__';
+	}
+
+	async function onDropOnRoot(e: DragEvent) {
+		e.preventDefault();
+		const sourceId = draggedId ?? e.dataTransfer?.getData('text/plain');
+		draggedId = null;
+		dropTargetId = null;
+		if (!sourceId) return;
+		const rootCount = vault.nodes.filter((n) => n.parentId === null).length;
+		await vault.moveNode(sourceId, null, rootCount);
+	}
+
+	function onDragEnd() {
+		draggedId = null;
+		dropTargetId = null;
+	}
+</script>
+
+<aside class="sidebar">
+	<div class="sidebar-top">
+		<div class="brand">
+			<span aria-hidden="true">🌲</span>
+			<strong>AoniKeep</strong>
+		</div>
+		<div class="top-actions">
+			<button
+				type="button"
+				class="icon-btn"
+				title="Nueva nota raíz"
+				onclick={addRootNode}>
+				+ Nota
+			</button>
+			<button
+				type="button"
+				class="icon-btn"
+				title="Cambiar orden del árbol"
+				onclick={cycleSort}>
+				{sortLabel(vault.sortMode)}
+			</button>
+		</div>
+	</div>
+
+	<div
+		class="tree-list"
+		role="tree"
+		tabindex="-1"
+		aria-label="Árbol de notas"
+		ondragover={onDragOverRoot}
+		ondrop={onDropOnRoot}>
+		{#if vault.visibleTree.length === 0}
+			<div class="empty-tree">
+				<p>No hay notas todavía.</p>
+				<button type="button" class="icon-btn" onclick={addRootNode}>Crear primera nota</button>
+			</div>
+		{:else}
+			{#each vault.visibleTree as item (item.node.id)}
+				<div
+					class="tree-row"
+					class:selected={vault.selectedNodeId === item.node.id}
+					class:drop-target={dropTargetId === item.node.id}
+					style:padding-left={`${8 + item.depth * 18}px`}
+					role="treeitem"
+					aria-selected={vault.selectedNodeId === item.node.id}
+					aria-expanded={item.hasChildren ? item.isExpanded : undefined}
+					tabindex="0"
+					draggable="true"
+					ondragstart={(e) => onDragStart(item.node.id, e)}
+					ondragover={(e) => onDragOverNode(item.node.id, e)}
+					ondrop={(e) => onDropOnNode(item.node.id, e)}
+					ondragend={onDragEnd}
+					onclick={() => handleSelect(item.node.id)}
+					onkeydown={(e) => {
+						if (e.key === 'Enter' || e.key === ' ') {
+							e.preventDefault();
+							handleSelect(item.node.id);
+						} else if (e.key === 'ArrowRight' && item.hasChildren && !item.isExpanded) {
+							vault.toggleExpand(item.node.id);
+						} else if (e.key === 'ArrowLeft' && item.hasChildren && item.isExpanded) {
+							vault.toggleExpand(item.node.id);
+						}
+					}}>
+					<button
+						type="button"
+						class="twist"
+						class:invisible={!item.hasChildren}
+						aria-label={item.isExpanded ? 'Contraer' : 'Expandir'}
+						onclick={(e) => {
+							e.stopPropagation();
+							vault.toggleExpand(item.node.id);
+						}}>
+						{item.isExpanded ? '▾' : '▸'}
+					</button>
+
+					{#if item.node.color}
+						<span class="color-dot" style:background={item.node.color} aria-hidden="true"></span>
+					{/if}
+
+					<span class="node-icon" aria-hidden="true">
+						{item.node.icon ?? (item.hasChildren ? '📁' : '📄')}
+					</span>
+
+					<span class="node-title">{item.node.title || 'Sin título'}</span>
+
+					<span class="badges">
+						{#if item.node.isProtected}
+							<span class="badge" title="Nota protegida">🛡️</span>
+						{/if}
+						{#if item.node.isReadOnly}
+							<span class="badge" title="Solo lectura">🔒</span>
+						{/if}
+					</span>
+
+					<button
+						type="button"
+						class="row-add"
+						title="Agregar sub-nota"
+						aria-label={`Agregar sub-nota en ${item.node.title}`}
+						onclick={(e) => addChildNode(item.node.id, e)}>
+						+
+					</button>
+				</div>
+			{/each}
+
+			{#if draggedId}
+				<div class="root-dropzone" class:active={dropTargetId === '__root__'}>
+					Soltar aquí para mover a la raíz
+				</div>
+			{/if}
+		{/if}
+	</div>
+</aside>
+
+<style>
+	.sidebar {
+		width: 280px;
+		min-width: 220px;
+		max-width: 360px;
+		height: 100%;
+		display: flex;
+		flex-direction: column;
+		background: var(--bg-sidebar);
+		border-right: 1px solid var(--border-subtle);
+		user-select: none;
+	}
+
+	.sidebar-top {
+		padding: 12px 10px 10px;
+		border-bottom: 1px solid var(--border-subtle);
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+
+	.brand {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		font-size: 0.98rem;
+		padding: 0 4px;
+	}
+
+	.top-actions {
+		display: flex;
+		gap: 6px;
+	}
+
+	.icon-btn {
+		padding: 5px 10px;
+		border-radius: 7px;
+		border: 1px solid var(--border-subtle);
+		background: var(--bg-surface);
+		color: var(--fg-primary);
+		font-size: 0.8rem;
+		cursor: pointer;
+		transition: background 0.12s;
+	}
+
+	.icon-btn:hover {
+		background: var(--bg-hover);
+	}
+
+	.tree-list {
+		flex: 1;
+		overflow-y: auto;
+		padding: 6px 4px 16px;
+	}
+
+	.empty-tree {
+		padding: 24px 12px;
+		text-align: center;
+		color: var(--fg-secondary);
+		font-size: 0.88rem;
+	}
+
+	.tree-row {
+		display: flex;
+		align-items: center;
+		gap: 5px;
+		padding: 6px 8px;
+		border-radius: 7px;
+		cursor: pointer;
+		font-size: 0.88rem;
+		color: var(--fg-primary);
+		transition: background 0.1s;
+	}
+
+	.tree-row:hover {
+		background: var(--bg-hover);
+	}
+
+	.tree-row.selected {
+		background: var(--bg-selected);
+		font-weight: 600;
+	}
+
+	.tree-row.drop-target {
+		outline: 2px dashed var(--accent);
+		outline-offset: -2px;
+	}
+
+	.twist {
+		width: 18px;
+		height: 18px;
+		border: none;
+		background: transparent;
+		color: var(--fg-muted);
+		cursor: pointer;
+		padding: 0;
+		flex-shrink: 0;
+		font-size: 0.78rem;
+	}
+
+	.twist.invisible {
+		visibility: hidden;
+	}
+
+	.color-dot {
+		width: 7px;
+		height: 7px;
+		border-radius: 50%;
+		flex-shrink: 0;
+	}
+
+	.node-icon {
+		font-size: 0.9rem;
+		flex-shrink: 0;
+	}
+
+	.node-title {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.badges {
+		display: inline-flex;
+		gap: 2px;
+		font-size: 0.75rem;
+	}
+
+	.row-add {
+		opacity: 0;
+		width: 20px;
+		height: 20px;
+		border: none;
+		border-radius: 5px;
+		background: transparent;
+		color: var(--fg-secondary);
+		cursor: pointer;
+		font-size: 0.95rem;
+		line-height: 1;
+		padding: 0;
+		flex-shrink: 0;
+	}
+
+	.tree-row:hover .row-add,
+	.tree-row.selected .row-add,
+	.row-add:focus-visible {
+		opacity: 1;
+	}
+
+	.row-add:hover {
+		background: var(--bg-elevated);
+		color: var(--fg-primary);
+	}
+
+	.root-dropzone {
+		margin: 10px 8px 0;
+		padding: 10px;
+		border-radius: 8px;
+		border: 1px dashed var(--border-strong);
+		text-align: center;
+		font-size: 0.78rem;
+		color: var(--fg-secondary);
+	}
+
+	.root-dropzone.active {
+		border-color: var(--accent);
+		color: var(--accent);
+		background: var(--bg-selected);
+	}
+
+	@media (max-width: 768px) {
+		.sidebar {
+			width: 100%;
+			max-width: 300px;
+		}
+		.row-add {
+			opacity: 0.8;
+		}
+	}
+</style>
