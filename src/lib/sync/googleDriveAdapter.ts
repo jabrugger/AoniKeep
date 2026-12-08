@@ -76,7 +76,7 @@ export async function requestGoogleDriveToken(
 				resolve(resp.access_token);
 			},
 		});
-		client.requestAccessToken({ prompt: '' });
+		client.requestAccessToken({ prompt: 'select_account' });
 	});
 }
 
