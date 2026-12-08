@@ -17,3 +17,15 @@ npm run check    # Verificación de tipos Svelte + TypeScript
 npm run build    # Build estático / PWA en build/
 npm run tauri dev # App de escritorio Windows (Tauri v2)
 ```
+
+## Roadmap futuro
+
+- **Más proveedores de sincronización en la nube** (sobre la interfaz enchufable `SyncAdapter`, independientes por contenedor):
+  - **OneDrive**
+  - **Dropbox**
+  - **WebDAV / Nextcloud**
+  - **S3 / Cloudflare R2 / MinIO**
+  - **Carpeta local / Syncthing** (Windows/Tauri)
+- **Endurecimiento de escritorio (Tauri)**: flujo OAuth nativo en navegador externo (loopback) y CSP estricta en `tauri.conf.json`.
+- **Cambio de clave maestra / rotación de llaves** por contenedor.
+
