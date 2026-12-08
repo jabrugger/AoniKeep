@@ -2,9 +2,11 @@
 	import { onMount } from 'svelte';
 	import '../app.css';
 	import AttachmentsStrip from '../lib/components/AttachmentsStrip.svelte';
+	import ContainerHistoryModal from '../lib/components/ContainerHistoryModal.svelte';
 	import ContainerManagerModal from '../lib/components/ContainerManagerModal.svelte';
 	import ContainerTabBar from '../lib/components/ContainerTabBar.svelte';
 	import GlobalSearchModal from '../lib/components/GlobalSearchModal.svelte';
+	import NodeHistoryModal from '../lib/components/NodeHistoryModal.svelte';
 	import NodeLinkModal from '../lib/components/NodeLinkModal.svelte';
 	import NodePropertiesBar from '../lib/components/NodePropertiesBar.svelte';
 	import ProtectedGate from '../lib/components/ProtectedGate.svelte';
@@ -21,6 +23,8 @@
 	let mobileSidebarOpen = $state(false);
 	let globalSearchOpen = $state(false);
 	let containerManagerOpen = $state(false);
+	let nodeHistoryOpen = $state(false);
+	let containerHistoryOpen = $state(false);
 	let saveTimer: ReturnType<typeof setTimeout> | null = null;
 	let pendingSave: { store: VaultStore; id: string; content: string } | null = null;
 	let draftTitle = $state('');
@@ -246,6 +250,16 @@
 							<button
 								type="button"
 								class="top-btn"
+								title="Historial y papelera de este contenedor"
+								onclick={() => {
+									flushPendingSave();
+									containerHistoryOpen = true;
+								}}>
+								🕒 Historial{#if activeVault.deletedNodes.length > 0} ({activeVault.deletedNodes.length}){/if}
+							</button>
+							<button
+								type="button"
+								class="top-btn"
 								title={`Tema: ${theme.mode}`}
 								onclick={() => theme.cycle()}>
 								{themeIcon()}
@@ -268,7 +282,13 @@
 							<p>Seleccioná una nota del árbol o creá una nueva.</p>
 						</div>
 					{:else}
-						<NodePropertiesBar vault={activeVault} node={activeVault.selectedNode} />
+						<NodePropertiesBar
+							vault={activeVault}
+							node={activeVault.selectedNode}
+							onopenhistory={() => {
+								flushPendingSave();
+								nodeHistoryOpen = true;
+							}} />
 
 						{#if activeVault.isSelectedProtectedLocked}
 							<ProtectedGate
@@ -324,6 +344,21 @@
 					vault={activeVault}
 					onselecthit={(hit, opts) => void handleGlobalSearchHit(hit, opts)}
 					onclose={() => (globalSearchOpen = false)} />
+			{/if}
+
+			{#if nodeHistoryOpen && activeVault.selectedNode && !activeVault.isSelectedProtectedLocked}
+				<NodeHistoryModal
+					vault={activeVault}
+					node={activeVault.selectedNode}
+					onclose={() => (nodeHistoryOpen = false)} />
+			{/if}
+
+			{#if containerHistoryOpen}
+				<ContainerHistoryModal
+					vault={activeVault}
+					containerName={activeContainer?.name ?? 'AoniKeep'}
+					onopenrestored={(nodeId) => void openInternalNode(nodeId)}
+					onclose={() => (containerHistoryOpen = false)} />
 			{/if}
 		{/if}
 	</div>

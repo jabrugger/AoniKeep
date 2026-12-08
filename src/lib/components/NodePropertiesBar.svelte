@@ -2,7 +2,11 @@
 	import type { VaultStore } from '../stores/vault.svelte.js';
 	import type { NodeMeta } from '../types.js';
 
-	let { vault, node }: { vault: VaultStore; node: NodeMeta } = $props();
+	let {
+		vault,
+		node,
+		onopenhistory,
+	}: { vault: VaultStore; node: NodeMeta; onopenhistory?: () => void } = $props();
 
 	let showStyleMenu = $state(false);
 
@@ -58,6 +62,12 @@
 			class="pill warn"
 			onclick={() => vault.relockProtectedNode(node.id)}>
 			Ocultar ahora
+		</button>
+	{/if}
+
+	{#if onopenhistory}
+		<button type="button" class="pill" onclick={onopenhistory}>
+			🕒 Historial
 		</button>
 	{/if}
 

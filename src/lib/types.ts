@@ -75,5 +75,24 @@ export interface StoredAttachmentRecord {
 	dirty: boolean;
 }
 
+export type RevisionReason = 'autosave' | 'manual' | 'restore' | 'pre-delete';
+
+export interface NodeRevision {
+	id: string;
+	nodeId: string;
+	title: string;
+	content: string;
+	createdAt: number;
+	rev: number;
+	reason: RevisionReason;
+}
+
+export interface StoredNodeRevisionRecord {
+	id: string;
+	nodeId: string;
+	envelope: EncryptedEnvelope;
+	createdAt: number;
+}
+
 export type SortMode = 'manual' | 'alpha-asc' | 'alpha-desc';
 export type ThemeMode = 'system' | 'light' | 'dark';

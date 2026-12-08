@@ -4,9 +4,11 @@ import type {
 	AttachmentMeta,
 	NodeBody,
 	NodeMeta,
+	NodeRevision,
 	StoredAttachmentRecord,
 	StoredNodeBodyRecord,
 	StoredNodeMetaRecord,
+	StoredNodeRevisionRecord,
 	VaultMeta,
 } from '../types.js';
 
@@ -29,9 +31,14 @@ interface AoniKeepSchema extends DBSchema {
 		value: StoredAttachmentRecord;
 		indexes: { 'by-node': string };
 	};
+	node_revisions: {
+		key: string;
+		value: StoredNodeRevisionRecord;
+		indexes: { 'by-node': string; 'by-created': number };
+	};
 }
 
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const VAULT_META_KEY = 'default';
 
 export class VaultDb {
@@ -53,6 +60,11 @@ export class VaultDb {
 				if (!db.objectStoreNames.contains('attachments')) {
 					const store = db.createObjectStore('attachments', { keyPath: 'id' });
 					store.createIndex('by-node', 'nodeId');
+				}
+				if (!db.objectStoreNames.contains('node_revisions')) {
+					const store = db.createObjectStore('node_revisions', { keyPath: 'id' });
+					store.createIndex('by-node', 'nodeId');
+					store.createIndex('by-created', 'createdAt');
 				}
 			},
 		});
@@ -181,14 +193,68 @@ export class VaultDb {
 		await db.delete('attachments', id);
 	}
 
+	async saveNodeRevision(key: CryptoKey, revision: NodeRevision): Promise<void> {
+		const envelope = await encryptJson(key, revision);
+		const record: StoredNodeRevisionRecord = {
+			id: revision.id,
+			nodeId: revision.nodeId,
+			envelope,
+			createdAt: revision.createdAt,
+		};
+		const db = await this.dbPromise;
+		await db.put('node_revisions', record);
+	}
+
+	async getNodeRevisions(key: CryptoKey, nodeId: string): Promise<NodeRevision[]> {
+		const db = await this.dbPromise;
+		const records = await db.getAllFromIndex('node_revisions', 'by-node', nodeId);
+		const decrypted = await Promise.all(
+			records.map((rec) => decryptJson<NodeRevision>(key, rec.envelope)),
+		);
+		return decrypted.sort((a, b) => b.createdAt - a.createdAt);
+	}
+
+	async getRecentRevisions(key: CryptoKey, limit = 100): Promise<NodeRevision[]> {
+		const db = await this.dbPromise;
+		const records = await db.getAll('node_revisions');
+		records.sort((a, b) => b.createdAt - a.createdAt);
+		const slice = records.slice(0, limit);
+		return Promise.all(slice.map((rec) => decryptJson<NodeRevision>(key, rec.envelope)));
+	}
+
+	async deleteNodeRevision(id: string): Promise<void> {
+		const db = await this.dbPromise;
+		await db.delete('node_revisions', id);
+	}
+
+	async purgeNodePermanently(nodeId: string): Promise<void> {
+		const db = await this.dbPromise;
+		const [atts, revs] = await Promise.all([
+			db.getAllKeysFromIndex('attachments', 'by-node', nodeId),
+			db.getAllKeysFromIndex('node_revisions', 'by-node', nodeId),
+		]);
+		const tx = db.transaction(['node_meta', 'node_body', 'attachments', 'node_revisions'], 'readwrite');
+		await Promise.all([
+			tx.objectStore('node_meta').delete(nodeId),
+			tx.objectStore('node_body').delete(nodeId),
+			...atts.map((k) => tx.objectStore('attachments').delete(k)),
+			...revs.map((k) => tx.objectStore('node_revisions').delete(k)),
+			tx.done,
+		]);
+	}
+
 	async clearAll(): Promise<void> {
 		const db = await this.dbPromise;
-		const tx = db.transaction(['vault_meta', 'node_meta', 'node_body', 'attachments'], 'readwrite');
+		const tx = db.transaction(
+			['vault_meta', 'node_meta', 'node_body', 'attachments', 'node_revisions'],
+			'readwrite',
+		);
 		await Promise.all([
 			tx.objectStore('vault_meta').clear(),
 			tx.objectStore('node_meta').clear(),
 			tx.objectStore('node_body').clear(),
 			tx.objectStore('attachments').clear(),
+			tx.objectStore('node_revisions').clear(),
 			tx.done,
 		]);
 	}

@@ -13,16 +13,26 @@ import {
 	getSubtreeIds,
 	type FlatTreeItem,
 } from '../tree/treeUtils.js';
-import type { AttachmentMeta, NodeBody, NodeMeta, SortMode, VaultMeta } from '../types.js';
+import type {
+	AttachmentMeta,
+	NodeBody,
+	NodeMeta,
+	NodeRevision,
+	RevisionReason,
+	SortMode,
+	VaultMeta,
+} from '../types.js';
 
 export type VaultStatus = 'loading' | 'uninitialized' | 'locked' | 'unlocked';
 
 const MAX_BODY_CACHE = 100;
+const AUTO_SNAPSHOT_INTERVAL_MS = 60_000;
 
 export class VaultStore {
 	status = $state<VaultStatus>('loading');
 	vaultMeta = $state<VaultMeta | null>(null);
 	nodes = $state<NodeMeta[]>([]);
+	deletedNodes = $state<NodeMeta[]>([]);
 	selectedNodeId = $state<string | null>(null);
 	selectedBody = $state<NodeBody | null>(null);
 	selectedAttachments = $state<AttachmentMeta[]>([]);
@@ -36,6 +46,7 @@ export class VaultStore {
 	private key: CryptoKey | null = null;
 	private bodyCache = new Map<string, NodeBody>();
 	private objectUrlCache = new Map<string, string>();
+	private lastSnapshotAt = new Map<string, number>();
 	private autoLockTimer: ReturnType<typeof setTimeout> | null = null;
 
 	visibleTree = $derived<FlatTreeItem[]>(
@@ -87,7 +98,9 @@ export class VaultStore {
 		this.vaultMeta = meta;
 		this.key = key;
 		this.nodes = [];
+		this.deletedNodes = [];
 		this.bodyCache.clear();
+		this.lastSnapshotAt.clear();
 		this.unlockedProtectedIds = new Set();
 		this.status = 'unlocked';
 		this.resetAutoLock();
@@ -108,7 +121,11 @@ export class VaultStore {
 		const allMetas = await this.db.getAllNodeMeta(key);
 		this.key = key;
 		this.nodes = allMetas.filter((n) => n.deletedAt === null);
+		this.deletedNodes = allMetas
+			.filter((n) => n.deletedAt !== null)
+			.sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0));
 		this.bodyCache.clear();
+		this.lastSnapshotAt.clear();
 		this.unlockedProtectedIds = new Set();
 		this.status = 'unlocked';
 		this.resetAutoLock();
@@ -129,10 +146,12 @@ export class VaultStore {
 		this.revokeAllObjectUrls();
 		this.key = null;
 		this.nodes = [];
+		this.deletedNodes = [];
 		this.selectedNodeId = null;
 		this.selectedBody = null;
 		this.selectedAttachments = [];
 		this.bodyCache.clear();
+		this.lastSnapshotAt.clear();
 		this.unlockedProtectedIds = new Set();
 		this.status = this.vaultMeta ? 'locked' : 'uninitialized';
 	}
@@ -316,7 +335,27 @@ export class VaultStore {
 		const node = this.nodes.find((n) => n.id === id);
 		if (!node || node.isReadOnly) return;
 		const now = Date.now();
-		const prevBody = this.bodyCache.get(id);
+		const prevBody = this.bodyCache.get(id) ?? (await this.db.getNodeBody(this.key, id));
+
+		// Auto-snapshot previous state (throttled to at most once per minute per node)
+		// so the user can always rewind changes without bloating IndexedDB.
+		if (prevBody && prevBody.content !== content) {
+			const lastAt = this.lastSnapshotAt.get(id) ?? 0;
+			if (now - lastAt >= AUTO_SNAPSHOT_INTERVAL_MS) {
+				this.lastSnapshotAt.set(id, now);
+				const rev: NodeRevision = {
+					id: globalThis.crypto.randomUUID(),
+					nodeId: id,
+					title: node.title,
+					content: prevBody.content,
+					createdAt: prevBody.updatedAt || now,
+					rev: prevBody.rev,
+					reason: 'autosave',
+				};
+				await this.db.saveNodeRevision(this.key, rev);
+			}
+		}
+
 		const nextBody: NodeBody = {
 			id,
 			content,
@@ -339,6 +378,19 @@ export class VaultStore {
 
 		for (const node of this.nodes) {
 			if (subtreeIds.has(node.id)) {
+				const existingBody =
+					this.bodyCache.get(node.id) ?? (await this.db.getNodeBody(this.key, node.id));
+				if (existingBody) {
+					await this.db.saveNodeRevision(this.key, {
+						id: globalThis.crypto.randomUUID(),
+						nodeId: node.id,
+						title: node.title,
+						content: existingBody.content,
+						createdAt: now,
+						rev: existingBody.rev,
+						reason: 'pre-delete',
+					});
+				}
 				tombstones.push({ ...node, deletedAt: now, updatedAt: now, rev: node.rev + 1 });
 				this.bodyCache.delete(node.id);
 			} else {
@@ -348,6 +400,9 @@ export class VaultStore {
 
 		await this.db.saveNodeMetaBatch(this.key, tombstones);
 		this.nodes = remaining;
+		this.deletedNodes = [...tombstones, ...this.deletedNodes].sort(
+			(a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0),
+		);
 
 		if (this.selectedNodeId && subtreeIds.has(this.selectedNodeId)) {
 			const fallback = this.visibleTree[0]?.node.id ?? null;
@@ -525,6 +580,156 @@ export class VaultStore {
 		}
 
 		return map;
+	}
+
+	async createNodeSnapshot(
+		nodeId: string,
+		reason: RevisionReason = 'manual',
+	): Promise<NodeRevision | null> {
+		if (!this.key) return null;
+		const node =
+			this.nodes.find((n) => n.id === nodeId) ??
+			this.deletedNodes.find((n) => n.id === nodeId);
+		if (!node) return null;
+		const body = this.bodyCache.get(nodeId) ?? (await this.db.getNodeBody(this.key, nodeId));
+		const now = Date.now();
+		const revision: NodeRevision = {
+			id: globalThis.crypto.randomUUID(),
+			nodeId,
+			title: node.title,
+			content: body?.content ?? '',
+			createdAt: now,
+			rev: body?.rev ?? node.rev,
+			reason,
+		};
+		await this.db.saveNodeRevision(this.key, revision);
+		this.lastSnapshotAt.set(nodeId, now);
+		return revision;
+	}
+
+	async getNodeRevisions(nodeId: string): Promise<NodeRevision[]> {
+		if (!this.key) return [];
+		const node =
+			this.nodes.find((n) => n.id === nodeId) ??
+			this.deletedNodes.find((n) => n.id === nodeId);
+		if (node?.isProtected && !this.unlockedProtectedIds.has(nodeId)) {
+			return [];
+		}
+		return this.db.getNodeRevisions(this.key, nodeId);
+	}
+
+	async getContainerRecentRevisions(limit = 80): Promise<NodeRevision[]> {
+		if (!this.key) return [];
+		const lockedProtected = new Set<string>();
+		for (const n of [...this.nodes, ...this.deletedNodes]) {
+			if (n.isProtected && !this.unlockedProtectedIds.has(n.id)) {
+				lockedProtected.add(n.id);
+			}
+		}
+		const all = await this.db.getRecentRevisions(this.key, limit);
+		return all.filter((r) => !lockedProtected.has(r.nodeId));
+	}
+
+	async restoreNodeRevision(revision: NodeRevision): Promise<void> {
+		if (!this.key) return;
+		const deletedMatch = this.deletedNodes.find((n) => n.id === revision.nodeId);
+		if (deletedMatch) {
+			await this.restoreDeletedNode(deletedMatch.id);
+		}
+
+		const idx = this.nodes.findIndex((n) => n.id === revision.nodeId);
+		if (idx === -1) return;
+
+		// Save current state before rewinding so even a rewind can be undone.
+		await this.createNodeSnapshot(revision.nodeId, 'restore');
+
+		const now = Date.now();
+		const current = this.nodes[idx];
+		const updatedMeta: NodeMeta = {
+			...current,
+			title: revision.title,
+			updatedAt: now,
+			rev: current.rev + 1,
+		};
+		const prevBody = this.bodyCache.get(revision.nodeId);
+		const updatedBody: NodeBody = {
+			id: revision.nodeId,
+			content: revision.content,
+			updatedAt: now,
+			rev: (prevBody?.rev ?? current.rev) + 1,
+		};
+
+		await Promise.all([
+			this.db.saveNodeMeta(this.key, updatedMeta),
+			this.db.saveNodeBody(this.key, updatedBody),
+		]);
+
+		const copy = [...this.nodes];
+		copy[idx] = updatedMeta;
+		this.nodes = copy;
+		this.putBodyCache(updatedBody);
+		if (this.selectedNodeId === revision.nodeId) {
+			this.selectedBody = updatedBody;
+		}
+	}
+
+	async getDeletedNodeBody(nodeId: string): Promise<string | null> {
+		if (!this.key) return null;
+		const node = this.deletedNodes.find((n) => n.id === nodeId);
+		if (!node) return null;
+		if (node.isProtected && !this.unlockedProtectedIds.has(nodeId)) return null;
+		const body = await this.db.getNodeBody(this.key, nodeId);
+		return body?.content ?? '';
+	}
+
+	async restoreDeletedNode(id: string): Promise<void> {
+		if (!this.key) return;
+		const target = this.deletedNodes.find((n) => n.id === id);
+		if (!target) return;
+
+		// Collect target plus any deleted descendants that belonged to it.
+		const toRestoreIds = new Set<string>([id]);
+		let added = true;
+		while (added) {
+			added = false;
+			for (const d of this.deletedNodes) {
+				if (!toRestoreIds.has(d.id) && d.parentId && toRestoreIds.has(d.parentId)) {
+					toRestoreIds.add(d.id);
+					added = true;
+				}
+			}
+		}
+
+		const activeIds = new Set(this.nodes.map((n) => n.id));
+		const now = Date.now();
+		const restored: NodeMeta[] = [];
+		const stillDeleted: NodeMeta[] = [];
+
+		for (const d of this.deletedNodes) {
+			if (toRestoreIds.has(d.id)) {
+				const parentValid =
+					d.parentId === null || activeIds.has(d.parentId) || toRestoreIds.has(d.parentId);
+				restored.push({
+					...d,
+					parentId: parentValid ? d.parentId : null,
+					deletedAt: null,
+					updatedAt: now,
+					rev: d.rev + 1,
+				});
+			} else {
+				stillDeleted.push(d);
+			}
+		}
+
+		await this.db.saveNodeMetaBatch(this.key, restored);
+		this.nodes = [...this.nodes, ...restored];
+		this.deletedNodes = stillDeleted;
+	}
+
+	async purgeDeletedNode(id: string): Promise<void> {
+		if (!this.key) return;
+		await this.db.purgeNodePermanently(id);
+		this.deletedNodes = this.deletedNodes.filter((n) => n.id !== id);
 	}
 }
 
