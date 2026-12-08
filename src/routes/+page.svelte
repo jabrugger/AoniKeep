@@ -2,21 +2,30 @@
 	import { onMount } from 'svelte';
 	import '../app.css';
 	import AttachmentsStrip from '../lib/components/AttachmentsStrip.svelte';
+	import GlobalSearchModal from '../lib/components/GlobalSearchModal.svelte';
 	import NodeLinkModal from '../lib/components/NodeLinkModal.svelte';
 	import NodePropertiesBar from '../lib/components/NodePropertiesBar.svelte';
 	import ProtectedGate from '../lib/components/ProtectedGate.svelte';
 	import TreeSidebar from '../lib/components/TreeSidebar.svelte';
 	import VaultLockScreen from '../lib/components/VaultLockScreen.svelte';
 	import WysiwygEditor from '../lib/components/WysiwygEditor.svelte';
+	import type { GlobalSearchHit } from '../lib/search/globalSearch.js';
 	import { theme } from '../lib/stores/theme.svelte.js';
 	import { vault } from '../lib/stores/vault.svelte.js';
 	import { getBreadcrumb } from '../lib/tree/treeUtils.js';
 	import type { AttachmentMeta, NodeMeta } from '../lib/types.js';
 
 	let mobileSidebarOpen = $state(false);
+	let globalSearchOpen = $state(false);
 	let saveTimer: ReturnType<typeof setTimeout> | null = null;
 	let pendingSave: { id: string; content: string } | null = null;
 	let draftTitle = $state('');
+	let editorRef = $state<{
+		openFind: (
+			withReplace?: boolean,
+			preset?: { query: string; matchCase?: boolean; wholeWord?: boolean; useRegex?: boolean },
+		) => void;
+	}>();
 
 	let nodeLinkResolver = $state<((node: NodeMeta | null) => void) | null>(null);
 
@@ -45,11 +54,21 @@
 		}
 
 		const onActivity = () => vault.touchActivity();
+		const onGlobalKeyDown = (e: KeyboardEvent) => {
+			const mod = e.ctrlKey || e.metaKey;
+			if (vault.status === 'unlocked' && mod && e.shiftKey && e.key.toLowerCase() === 'f') {
+				e.preventDefault();
+				flushPendingSave();
+				globalSearchOpen = true;
+			}
+		};
 		window.addEventListener('pointerdown', onActivity, { passive: true });
 		window.addEventListener('keydown', onActivity, { passive: true });
+		window.addEventListener('keydown', onGlobalKeyDown);
 		return () => {
 			window.removeEventListener('pointerdown', onActivity);
 			window.removeEventListener('keydown', onActivity);
+			window.removeEventListener('keydown', onGlobalKeyDown);
 			flushPendingSave();
 		};
 	});
@@ -81,6 +100,17 @@
 			vault.expandNode(trail[i].id);
 		}
 		await vault.selectNode(targetNodeId);
+	}
+
+	async function handleGlobalSearchHit(
+		hit: GlobalSearchHit,
+		opts: { query: string; matchCase: boolean; wholeWord: boolean; useRegex: boolean },
+	) {
+		globalSearchOpen = false;
+		await openInternalNode(hit.node.id);
+		queueMicrotask(() => {
+			editorRef?.openFind(false, opts);
+		});
 	}
 
 	function requestNodeLink(): Promise<NodeMeta | null> {
@@ -171,6 +201,16 @@
 					<button
 						type="button"
 						class="top-btn"
+						title="Buscar en todo el árbol (Ctrl+Shift+F)"
+						onclick={() => {
+							flushPendingSave();
+							globalSearchOpen = true;
+						}}>
+						🔍 Buscar
+					</button>
+					<button
+						type="button"
+						class="top-btn"
 						title={`Tema: ${theme.mode}`}
 						onclick={() => theme.cycle()}>
 						{themeIcon()}
@@ -217,6 +257,7 @@
 							<p class="loading-note">Descifrando nota…</p>
 						{:else}
 							<WysiwygEditor
+								bind:this={editorRef}
 								nodeId={vault.selectedNode.id}
 								value={vault.selectedBody?.content ?? ''}
 								readOnly={vault.selectedNode.isReadOnly}
@@ -238,6 +279,12 @@
 			currentNodeId={vault.selectedNodeId}
 			onpick={(node) => finishNodeLink(node)}
 			oncancel={() => finishNodeLink(null)} />
+	{/if}
+
+	{#if globalSearchOpen}
+		<GlobalSearchModal
+			onselecthit={(hit, opts) => void handleGlobalSearchHit(hit, opts)}
+			onclose={() => (globalSearchOpen = false)} />
 	{/if}
 {/if}
 

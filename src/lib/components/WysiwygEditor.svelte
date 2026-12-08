@@ -38,12 +38,25 @@
 	import '@milkdown/prose/tables/style/tables.css';
 
 	import {
+		allMatches,
+		clearTransaction,
+		currentMatch,
+		findPlugin,
+		findStatus,
+		replaceAllMatches,
+		replaceMatch,
+		searchTransaction,
+		stepTransaction,
+		type FindStatus,
+	} from '../editor/documentFind.js';
+	import {
 		makeAttachmentLink,
 		makeNodeLink,
 		parseAttachmentLink,
 		parseNodeLink,
 	} from '../editor/links.js';
 	import type { AttachmentMeta, NodeMeta } from '../types.js';
+	import FindBar from './FindBar.svelte';
 
 	interface Props {
 		nodeId: string;
@@ -70,8 +83,18 @@
 	let container = $state<HTMLDivElement>();
 	let imageInput = $state<HTMLInputElement>();
 	let fileInput = $state<HTMLInputElement>();
+	let findBar = $state<{ focus: () => void }>();
 	let editor = $state<Editor | null>(null);
 	let activeTools = $state<Set<string>>(new Set());
+
+	let findOpen = $state(false);
+	let showReplace = $state(false);
+	let query = $state('');
+	let replacement = $state('');
+	let matchCase = $state(false);
+	let wholeWord = $state(false);
+	let useRegex = $state(false);
+	let status = $state<FindStatus>({ total: 0, current: 0 });
 
 	const handlers = {
 		onchange: (_content: string) => {},
@@ -180,6 +203,7 @@
 					dispatchTransaction(this: EditorView, tr) {
 						const next = this.state.apply(tr);
 						this.updateState(next);
+						status = findStatus(next);
 						activeTools = computeActiveTools(next);
 						if (tr.docChanged) {
 							changed = true;
@@ -197,6 +221,7 @@
 			.use(clipboard)
 			.use(cursor)
 			.use(trailing)
+			.use(findPlugin)
 			.create()
 			.then((created) => {
 				if (destroyed) {
@@ -239,6 +264,87 @@
 
 	function focus() {
 		editor?.action((ctx) => ctx.get(editorViewCtx).focus());
+	}
+
+	function withView(action: (view: EditorView) => void) {
+		editor?.action((ctx) => action(ctx.get(editorViewCtx)));
+	}
+
+	const findOptions = () => ({ query, matchCase, wholeWord, useRegex });
+
+	function runFind() {
+		withView((view) => view.dispatch(searchTransaction(view.state, findOptions())));
+	}
+
+	function step(direction: 1 | -1) {
+		withView((view) => {
+			const tr = stepTransaction(view.state, direction);
+			if (tr) view.dispatch(tr);
+		});
+	}
+
+	function replaceCurrent() {
+		if (readOnly) return;
+		withView((view) => {
+			const match = currentMatch(view.state);
+			if (!match) return;
+			view.dispatch(replaceMatch(view.state, match, replacement));
+			view.dispatch(searchTransaction(view.state, findOptions()));
+		});
+	}
+
+	function replaceEvery() {
+		if (readOnly) return;
+		withView((view) =>
+			view.dispatch(replaceAllMatches(view.state, allMatches(view.state), replacement)),
+		);
+	}
+
+	export function openFind(
+		withReplace = false,
+		preset?: { query: string; matchCase?: boolean; wholeWord?: boolean; useRegex?: boolean },
+	) {
+		if (preset) {
+			query = preset.query;
+			if (preset.matchCase !== undefined) matchCase = preset.matchCase;
+			if (preset.wholeWord !== undefined) wholeWord = preset.wholeWord;
+			if (preset.useRegex !== undefined) useRegex = preset.useRegex;
+		} else {
+			withView((view) => {
+				const { from, to } = view.state.selection;
+				const selected = view.state.doc.textBetween(from, to, '\n');
+				if (selected && !selected.includes('\n')) query = selected;
+			});
+		}
+		findOpen = true;
+		if (withReplace) showReplace = true;
+		queueMicrotask(() => {
+			runFind();
+			findBar?.focus();
+		});
+	}
+
+	function closeFind() {
+		findOpen = false;
+		withView((view) => view.dispatch(clearTransaction(view.state)));
+		focus();
+	}
+
+	function onRootKeyDown(e: KeyboardEvent) {
+		const mod = e.ctrlKey || e.metaKey;
+		if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+			e.preventDefault();
+			openFind(false);
+		} else if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'h') {
+			e.preventDefault();
+			openFind(true);
+		} else if (findOpen && e.key === 'F3') {
+			e.preventDefault();
+			step(e.shiftKey ? -1 : 1);
+		} else if (findOpen && e.key === 'Escape') {
+			e.preventDefault();
+			closeFind();
+		}
 	}
 
 	function insertChecklist() {
@@ -391,7 +497,7 @@
 	] as const;
 </script>
 
-<div class="wysiwyg-root" class:readonly={readOnly}>
+<div class="wysiwyg-root" class:readonly={readOnly} role="presentation" onkeydown={onRootKeyDown}>
 	<div class="wysiwyg-toolbar" role="toolbar" aria-label="Herramientas de formato">
 		<div class="wysiwyg-tools">
 			{#each toolGroups as group, groupIndex (groupIndex)}
@@ -413,8 +519,38 @@
 					</button>
 				{/each}
 			{/each}
+			<span class="wysiwyg-sep" aria-hidden="true"></span>
+			<button
+				type="button"
+				class="wysiwyg-btn"
+				class:active={findOpen}
+				aria-label="Buscar en esta nota (Ctrl+F)"
+				title="Buscar en esta nota (Ctrl+F)"
+				onmousedown={(e) => e.preventDefault()}
+				onclick={() => openFind(false)}>
+				🔍
+			</button>
 		</div>
 	</div>
+
+	{#if findOpen}
+		<FindBar
+			bind:this={findBar}
+			bind:query
+			bind:replacement
+			bind:matchCase
+			bind:wholeWord
+			bind:useRegex
+			bind:showReplace
+			{readOnly}
+			{status}
+			onchange={runFind}
+			onnext={() => step(1)}
+			onprevious={() => step(-1)}
+			onreplace={replaceCurrent}
+			onreplaceall={replaceEvery}
+			onclose={closeFind} />
+	{/if}
 
 	<input
 		bind:this={imageInput}
@@ -557,6 +693,16 @@
 		overflow-y: auto;
 		overflow-x: hidden;
 		min-height: 0;
+	}
+
+	.wysiwyg-surface :global(.find-match) {
+		background: color-mix(in srgb, var(--warning) 30%, transparent);
+		border-radius: 2px;
+	}
+
+	.wysiwyg-surface :global(.find-match-current) {
+		background: color-mix(in srgb, var(--warning) 62%, transparent);
+		outline: 1px solid var(--warning);
 	}
 
 	.wysiwyg-surface :global(.milkdown) {

@@ -492,6 +492,40 @@ export class VaultStore {
 			this.selectedAttachments = this.selectedAttachments.filter((a) => a.id !== attachmentId);
 		}
 	}
+
+	/**
+	 * Loads decrypted bodies for all non-protected and unlocked-protected nodes,
+	 * reusing the in-memory cache so repeated global searches are instant.
+	 */
+	async getSearchableBodies(): Promise<Map<string, string>> {
+		const map = new Map<string, string>();
+		if (!this.key) return map;
+
+		const missingIds: string[] = [];
+		for (const node of this.nodes) {
+			if (node.deletedAt !== null) continue;
+			if (node.isProtected && !this.unlockedProtectedIds.has(node.id)) continue;
+			const cached = this.bodyCache.get(node.id);
+			if (cached) {
+				map.set(node.id, cached.content);
+			} else {
+				missingIds.push(node.id);
+			}
+		}
+
+		if (missingIds.length > 0) {
+			const loaded = await Promise.all(
+				missingIds.map(async (id) => ({ id, body: await this.db.getNodeBody(this.key!, id) })),
+			);
+			for (const { id, body } of loaded) {
+				const content = body?.content ?? '';
+				if (body) this.putBodyCache(body);
+				map.set(id, content);
+			}
+		}
+
+		return map;
+	}
 }
 
 export const vault = new VaultStore();
