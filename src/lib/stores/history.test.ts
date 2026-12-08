@@ -84,4 +84,26 @@ describe('VaultStore history, rewind and trash recovery', () => {
 		await store.selectNode(node.id);
 		expect(store.selectedBody?.content).toBe('Última edición antes de bloquear');
 	});
+
+	it('blocks unprotecting or deleting a locked protected node until unlocked with PIN/password (Bug 5)', async () => {
+		const db = new VaultDb(`prot-${crypto.randomUUID()}`);
+		const store = new VaultStore(db);
+		await store.createVault('master-pass-999', { protectedPin: '4321' });
+
+		const secret = await store.createNode(null, 'Secreto', { initialContent: 'clave bancaria' });
+		await store.updateNodeMeta(secret.id, { isProtected: true });
+		store.relockProtectedNode(secret.id);
+
+		// Attempting to unprotect or delete while locked must be rejected
+		await store.updateNodeMeta(secret.id, { isProtected: false });
+		expect(store.nodes.find((n) => n.id === secret.id)?.isProtected).toBe(true);
+
+		await store.deleteNode(secret.id);
+		expect(store.nodes.some((n) => n.id === secret.id)).toBe(true);
+
+		// After unlocking with PIN, unprotecting works
+		expect(await store.unlockProtectedNode(secret.id, '4321')).toBe(true);
+		await store.updateNodeMeta(secret.id, { isProtected: false });
+		expect(store.nodes.find((n) => n.id === secret.id)?.isProtected).toBe(false);
+	});
 });

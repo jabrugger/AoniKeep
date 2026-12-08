@@ -332,6 +332,10 @@ export class VaultStore {
 		const idx = this.nodes.findIndex((n) => n.id === id);
 		if (idx === -1) return;
 		const current = this.nodes[idx];
+		// Never allow unprotecting or modifying a protected node while it is still locked.
+		if (current.isProtected && !this.unlockedProtectedIds.has(id)) {
+			return;
+		}
 		const cachedBodyRev = this.bodyCache.get(id)?.rev ?? 0;
 		const nextRev = Math.max(current.rev, cachedBodyRev) + 1;
 		const updated: NodeMeta = {
@@ -405,6 +409,8 @@ export class VaultStore {
 
 	async deleteNode(id: string): Promise<void> {
 		if (!this.key) return;
+		const target = this.nodes.find((n) => n.id === id);
+		if (target?.isProtected && !this.unlockedProtectedIds.has(id)) return;
 		const subtreeIds = getSubtreeIds(this.nodes, id);
 		const now = Date.now();
 		const tombstones: NodeMeta[] = [];
@@ -618,23 +624,65 @@ export class VaultStore {
 	}
 
 	/**
-	 * Loads ALL active node bodies (including protected ones) for explicit user-triggered full backup.
+	 * Loads ALL active node bodies and attachments for explicit user-triggered full backup.
 	 */
-	async getAllDecryptedBodiesForBackup(): Promise<Map<string, string>> {
-		const map = new Map<string, string>();
-		if (!this.key) return map;
-		const loaded = await Promise.all(
-			this.nodes
-				.filter((n) => n.deletedAt === null)
-				.map(async (n) => {
-					const cached = this.bodyCache.get(n.id);
-					if (cached) return { id: n.id, content: cached.content };
-					const body = await this.db.getNodeBody(this.key!, n.id);
-					return { id: n.id, content: body?.content ?? '' };
-				}),
+	async getAllDecryptedDataForBackup(): Promise<{
+		bodies: Map<string, string>;
+		attachments: { meta: AttachmentMeta; bytes: Uint8Array<ArrayBuffer> }[];
+	}> {
+		const bodies = new Map<string, string>();
+		const attachments: { meta: AttachmentMeta; bytes: Uint8Array<ArrayBuffer> }[] = [];
+		if (!this.key) return { bodies, attachments };
+
+		const activeNodes = this.nodes.filter((n) => n.deletedAt === null);
+		const loadedBodies = await Promise.all(
+			activeNodes.map(async (n) => {
+				const cached = this.bodyCache.get(n.id);
+				if (cached) return { id: n.id, content: cached.content };
+				const body = await this.db.getNodeBody(this.key!, n.id);
+				return { id: n.id, content: body?.content ?? '' };
+			}),
 		);
-		for (const item of loaded) map.set(item.id, item.content);
-		return map;
+		for (const item of loadedBodies) bodies.set(item.id, item.content);
+
+		const activeNodeIds = new Set(activeNodes.map((n) => n.id));
+		const rawAtts = await this.db.getAllRawAttachmentRecords();
+		for (const rec of rawAtts) {
+			if (rec.deleted || !activeNodeIds.has(rec.nodeId)) continue;
+			const dec = await this.db.getAttachment(this.key, rec.id);
+			if (dec) attachments.push(dec);
+		}
+		return { bodies, attachments };
+	}
+
+	async importAttachmentBytes(
+		nodeId: string,
+		meta: Omit<AttachmentMeta, 'id' | 'nodeId'>,
+		bytes: Uint8Array<ArrayBuffer>,
+	): Promise<AttachmentMeta> {
+		if (!this.key) throw new Error('Bóveda bloqueada');
+		const idx = this.nodes.findIndex((n) => n.id === nodeId);
+		if (idx === -1) throw new Error('Nodo no encontrado');
+
+		const attMeta: AttachmentMeta = {
+			...meta,
+			id: globalThis.crypto.randomUUID(),
+			nodeId,
+		};
+		await this.db.saveAttachment(this.key, attMeta, bytes);
+
+		const current = this.nodes[idx];
+		const updatedNode: NodeMeta = {
+			...current,
+			attachmentIds: [...current.attachmentIds, attMeta.id],
+			updatedAt: Date.now(),
+			rev: current.rev + 1,
+		};
+		await this.db.saveNodeMeta(this.key, updatedNode);
+		const copy = [...this.nodes];
+		copy[idx] = updatedNode;
+		this.nodes = copy;
+		return attMeta;
 	}
 
 	async createNodeSnapshot(

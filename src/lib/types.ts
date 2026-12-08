@@ -56,6 +56,7 @@ export interface StoredNodeMetaRecord {
 	updatedAt: number;
 	dirty: boolean;
 	deleted: boolean;
+	purged?: boolean;
 }
 
 export interface StoredNodeBodyRecord {

@@ -13,15 +13,22 @@
 	const ICONS = ['📄', '📝', '📁', '🌲', '💡', '🔑', '📌', '📚', '💻', '✅', '⭐', '🧪'];
 	const COLORS = [null, '#38bdf8', '#34d399', '#fbbf24', '#f87171', '#a78bfa', '#f472b6'];
 
+	const isProtectedLocked = $derived(
+		node.isProtected && !vault.unlockedProtectedIds.has(node.id),
+	);
+
 	async function toggleReadOnly() {
+		if (isProtectedLocked) return;
 		await vault.updateNodeMeta(node.id, { isReadOnly: !node.isReadOnly });
 	}
 
 	async function toggleProtected() {
+		if (isProtectedLocked) return;
 		await vault.updateNodeMeta(node.id, { isProtected: !node.isProtected });
 	}
 
 	async function handleDelete() {
+		if (isProtectedLocked) return;
 		const confirmed = window.confirm(
 			`¿Eliminar "${node.title || 'Sin título'}" y todas sus sub-notas?`,
 		);
@@ -36,6 +43,7 @@
 		type="button"
 		class="pill"
 		class:active={showStyleMenu}
+		disabled={isProtectedLocked}
 		onclick={() => (showStyleMenu = !showStyleMenu)}>
 		{node.icon ?? '📄'} Ícono / Color
 	</button>
@@ -44,6 +52,7 @@
 		type="button"
 		class="pill"
 		class:active={node.isReadOnly}
+		disabled={isProtectedLocked}
 		onclick={toggleReadOnly}>
 		🔒 {node.isReadOnly ? 'Solo lectura' : 'Editable'}
 	</button>
@@ -52,6 +61,8 @@
 		type="button"
 		class="pill"
 		class:active={node.isProtected}
+		disabled={isProtectedLocked}
+		title={isProtectedLocked ? 'Desbloqueá esta nota con tu PIN o clave primero' : undefined}
 		onclick={toggleProtected}>
 		🛡️ {node.isProtected ? 'Protegida' : 'Proteger'}
 	</button>
@@ -65,13 +76,13 @@
 		</button>
 	{/if}
 
-	{#if onopenhistory}
+	{#if onopenhistory && !isProtectedLocked}
 		<button type="button" class="pill" onclick={onopenhistory}>
 			🕒 Historial
 		</button>
 	{/if}
 
-	<button type="button" class="pill danger" onclick={handleDelete}>
+	<button type="button" class="pill danger" disabled={isProtectedLocked} onclick={handleDelete}>
 		Eliminar
 	</button>
 </div>

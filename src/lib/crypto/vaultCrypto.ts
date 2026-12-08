@@ -1,6 +1,6 @@
 import type { EncryptedEnvelope, VaultMeta } from '../types.js';
 
-export const DEFAULT_PBKDF2_ITERATIONS = 310_000;
+export const DEFAULT_PBKDF2_ITERATIONS = 600_000;
 const PIN_PBKDF2_ITERATIONS = 100_000;
 const VERIFIER_SENTINEL = 'AONIKEEP_VAULT_V1';
 

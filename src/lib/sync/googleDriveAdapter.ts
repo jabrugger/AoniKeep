@@ -22,6 +22,7 @@ interface DriveFileEntry {
 	name: string;
 	modifiedTime?: string;
 	size?: string;
+	md5Checksum?: string;
 }
 
 /**
@@ -180,7 +181,7 @@ export class GoogleDriveAdapter implements SyncAdapter {
 
 		do {
 			const q = `'${folderId}' in parents and trashed=false`;
-			let url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,modifiedTime,size)&pageSize=1000`;
+			let url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,modifiedTime,size,md5Checksum)&pageSize=1000`;
 			if (pageToken) url += `&pageToken=${encodeURIComponent(pageToken)}`;
 
 			const res = await this.authedFetch(url);
@@ -195,6 +196,7 @@ export class GoogleDriveAdapter implements SyncAdapter {
 					path: logicalPath,
 					updatedAt: f.modifiedTime ? Date.parse(f.modifiedTime) : Date.now(),
 					size: f.size ? Number(f.size) : undefined,
+					etag: f.md5Checksum,
 				});
 			}
 			pageToken = data.nextPageToken;

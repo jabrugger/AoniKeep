@@ -7,8 +7,14 @@ import {
 	encryptJson,
 	randomBytes,
 } from '../crypto/vaultCrypto.js';
+import {
+	ATTACHMENT_LINK_PREFIX,
+	NODE_LINK_PREFIX,
+	makeAttachmentLink,
+	makeNodeLink,
+} from '../editor/links.js';
 import type { VaultStore } from '../stores/vault.svelte.js';
-import type { EncryptedEnvelope, NodeMeta } from '../types.js';
+import type { AttachmentMeta, EncryptedEnvelope, NodeMeta } from '../types.js';
 
 export interface ExportedNodeRecord {
 	id: string;
@@ -24,12 +30,24 @@ export interface ExportedNodeRecord {
 	updatedAt: number;
 }
 
+export interface ExportedAttachmentRecord {
+	id: string;
+	nodeId: string;
+	name: string;
+	mimeType: string;
+	size: number;
+	sha256: string;
+	createdAt: number;
+	dataBase64: string;
+}
+
 export interface AoniKeepBackupPayload {
 	format: 'aonikeep-backup';
 	version: 1;
 	exportedAt: number;
 	containerName: string;
 	nodes: ExportedNodeRecord[];
+	attachments?: ExportedAttachmentRecord[];
 }
 
 export interface AoniKeepBackupFile {
@@ -47,6 +65,8 @@ export async function createAoniKeepBackup(
 	bodiesById: ReadonlyMap<string, string>,
 	containerName: string,
 	password?: string,
+	attachments: readonly { meta: AttachmentMeta; bytes: Uint8Array<ArrayBuffer> }[] = [],
+	iterations = DEFAULT_PBKDF2_ITERATIONS,
 ): Promise<string> {
 	const exportedNodes: ExportedNodeRecord[] = nodes
 		.filter((n) => n.deletedAt === null)
@@ -64,17 +84,28 @@ export async function createAoniKeepBackup(
 			updatedAt: n.updatedAt,
 		}));
 
+	const exportedAttachments: ExportedAttachmentRecord[] = attachments.map(({ meta, bytes }) => ({
+		id: meta.id,
+		nodeId: meta.nodeId,
+		name: meta.name,
+		mimeType: meta.mimeType,
+		size: meta.size,
+		sha256: meta.sha256,
+		createdAt: meta.createdAt,
+		dataBase64: bytesToBase64(bytes),
+	}));
+
 	const payload: AoniKeepBackupPayload = {
 		format: 'aonikeep-backup',
 		version: 1,
 		exportedAt: Date.now(),
 		containerName,
 		nodes: exportedNodes,
+		attachments: exportedAttachments,
 	};
 
 	if (password && password.trim().length > 0) {
 		const salt = randomBytes(16);
-		const iterations = DEFAULT_PBKDF2_ITERATIONS;
 		const key = await deriveVaultKey(password, salt, iterations);
 		const envelope = await encryptJson(key, payload);
 		const file: AoniKeepBackupFile = {
@@ -128,6 +159,7 @@ export async function parseAoniKeepBackup(
 }
 
 export interface ImportedTreeNode {
+	originalId?: string;
 	title: string;
 	content: string;
 	icon?: string | null;
@@ -144,6 +176,7 @@ export function flatBackupToImportedTree(nodes: readonly ExportedNodeRecord[]): 
 
 	for (const n of sorted) {
 		byId.set(n.id, {
+			originalId: n.id,
 			title: n.title,
 			content: n.content,
 			icon: n.icon,
@@ -166,12 +199,36 @@ export function flatBackupToImportedTree(nodes: readonly ExportedNodeRecord[]): 
 	return roots;
 }
 
+export function remapInternalLinks(
+	content: string,
+	nodeIdMap: ReadonlyMap<string, string>,
+	attIdMap: ReadonlyMap<string, string>,
+): string {
+	let result = content;
+	for (const [oldId, newId] of nodeIdMap.entries()) {
+		const oldUri = makeNodeLink(oldId);
+		const rawOldUri = `${NODE_LINK_PREFIX}${oldId}`;
+		const newUri = makeNodeLink(newId);
+		result = result.replaceAll(oldUri, newUri).replaceAll(rawOldUri, newUri);
+	}
+	for (const [oldId, newId] of attIdMap.entries()) {
+		const oldUri = makeAttachmentLink(oldId);
+		const rawOldUri = `${ATTACHMENT_LINK_PREFIX}${oldId}`;
+		const newUri = makeAttachmentLink(newId);
+		result = result.replaceAll(oldUri, newUri).replaceAll(rawOldUri, newUri);
+	}
+	return result;
+}
+
 export async function insertImportedTreeIntoVault(
 	vault: VaultStore,
 	roots: readonly ImportedTreeNode[],
 	parentId: string | null = null,
+	attachments: readonly ExportedAttachmentRecord[] = [],
 ): Promise<number> {
 	let count = 0;
+	const nodeIdMap = new Map<string, string>();
+	const createdEntries: { newId: string; rawContent: string; isReadOnly: boolean; isProtected: boolean }[] = [];
 
 	const insertRecursive = async (
 		items: readonly ImportedTreeNode[],
@@ -183,12 +240,15 @@ export async function insertImportedTreeIntoVault(
 				color: item.color ?? null,
 				initialContent: item.content,
 			});
-			if (item.isReadOnly || item.isProtected) {
-				await vault.updateNodeMeta(created.id, {
-					isReadOnly: Boolean(item.isReadOnly),
-					isProtected: Boolean(item.isProtected),
-				});
+			if (item.originalId) {
+				nodeIdMap.set(item.originalId, created.id);
 			}
+			createdEntries.push({
+				newId: created.id,
+				rawContent: item.content,
+				isReadOnly: Boolean(item.isReadOnly),
+				isProtected: Boolean(item.isProtected),
+			});
 			count++;
 			if (item.children.length > 0) {
 				await insertRecursive(item.children, created.id);
@@ -197,5 +257,42 @@ export async function insertImportedTreeIntoVault(
 	};
 
 	await insertRecursive(roots, parentId);
+
+	// Import attachments mapped to the new node IDs
+	const attIdMap = new Map<string, string>();
+	for (const att of attachments) {
+		const mappedNodeId = nodeIdMap.get(att.nodeId);
+		if (!mappedNodeId) continue;
+		const bytes = base64ToBytes(att.dataBase64);
+		const createdAtt = await vault.importAttachmentBytes(
+			mappedNodeId,
+			{
+				name: att.name,
+				mimeType: att.mimeType,
+				size: att.size,
+				sha256: att.sha256,
+				createdAt: att.createdAt,
+			},
+			bytes,
+		);
+		attIdMap.set(att.id, createdAtt.id);
+	}
+
+	// Rewrite internal node & attachment links, then apply readOnly/protected flags
+	for (const entry of createdEntries) {
+		if (nodeIdMap.size > 0 || attIdMap.size > 0) {
+			const remapped = remapInternalLinks(entry.rawContent, nodeIdMap, attIdMap);
+			if (remapped !== entry.rawContent) {
+				await vault.saveNodeContent(entry.newId, remapped);
+			}
+		}
+		if (entry.isReadOnly || entry.isProtected) {
+			await vault.updateNodeMeta(entry.newId, {
+				isReadOnly: entry.isReadOnly,
+				isProtected: entry.isProtected,
+			});
+		}
+	}
+
 	return count;
 }

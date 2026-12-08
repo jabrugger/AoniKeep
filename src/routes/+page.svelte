@@ -73,6 +73,9 @@
 		if ('serviceWorker' in navigator && !('__TAURI_INTERNALS__' in window)) {
 			navigator.serviceWorker.register('/sw.js').catch(() => {});
 		}
+		if (navigator.storage?.persist) {
+			void navigator.storage.persist().catch(() => {});
+		}
 
 		const cleanupNet = syncManager.initNetworkListeners(() => {
 			const c = containers.activeContainer;

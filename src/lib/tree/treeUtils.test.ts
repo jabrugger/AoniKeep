@@ -73,4 +73,14 @@ describe('treeUtils', () => {
 		expect(byId.get('a1')?.order).toBe(1);
 		expect(byId.get('a2')?.order).toBe(2);
 	});
+
+	it('breaks cross-device parent cycles (X->Y and Y->X) so no node disappears (Bug 4)', () => {
+		const cyclic: NodeMeta[] = [
+			makeNode({ id: 'x', title: 'Nodo X', parentId: 'y', order: 0 }),
+			makeNode({ id: 'y', title: 'Nodo Y', parentId: 'x', order: 1 }),
+		];
+		const flat = flattenVisibleTree(cyclic, new Set(['x', 'y']), 'manual');
+		const ids = flat.map((i) => i.node.id).sort();
+		expect(ids).toEqual(['x', 'y']);
+	});
 });

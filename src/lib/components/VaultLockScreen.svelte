@@ -21,8 +21,8 @@
 		e.preventDefault();
 		errorMsg = null;
 
-		if (password.length < 6) {
-			errorMsg = 'La clave maestra debe tener al menos 6 caracteres.';
+		if (password.length < 8) {
+			errorMsg = 'La clave maestra debe tener al menos 8 caracteres.';
 			return;
 		}
 

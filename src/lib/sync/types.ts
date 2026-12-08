@@ -4,6 +4,7 @@ export interface RemoteFileMeta {
 	path: string;
 	updatedAt: number;
 	size?: number;
+	etag?: string;
 }
 
 export interface SyncAdapter {
@@ -27,6 +28,7 @@ export interface RemoteNodeBundle {
 	rev: number;
 	updatedAt: number;
 	deleted: boolean;
+	purged?: boolean;
 	metaEnvelope: EncryptedEnvelope;
 	bodyEnvelope: EncryptedEnvelope | null;
 }
@@ -39,6 +41,7 @@ export interface RemoteAttachmentBundle {
 	id: string;
 	nodeId: string;
 	updatedAt: number;
+	deleted?: boolean;
 	metaEnvelope: EncryptedEnvelope;
 	iv: string;
 	ct: string; // base64 AES-256-GCM ciphertext

@@ -24,15 +24,36 @@ export function buildChildrenMap(
 	sortMode: SortMode = 'manual',
 ): Map<string | null, NodeMeta[]> {
 	const map = new Map<string | null, NodeMeta[]>();
-	const existingIds = new Set<string>();
+	const byId = new Map<string, NodeMeta>();
 	for (const node of nodes) {
-		if (node.deletedAt === null) existingIds.add(node.id);
+		if (node.deletedAt === null) byId.set(node.id, node);
 	}
 
-	for (const node of nodes) {
-		if (node.deletedAt !== null) continue;
-		// Orphan guard: if parent is missing/deleted, attach to root.
-		const parentKey = node.parentId && existingIds.has(node.parentId) ? node.parentId : null;
+	// Detect parent cycles (e.g. X -> Y on device A, Y -> X on device B) so no node can ever vanish.
+	const brokenToRoot = new Set<string>();
+	for (const node of byId.values()) {
+		const seen = new Set<string>([node.id]);
+		let currParent = node.parentId;
+		while (currParent && byId.has(currParent)) {
+			if (seen.has(currParent)) {
+				// Break cycle deterministically at the lowest-id node in the cycle.
+				let minId = currParent;
+				for (const id of seen) {
+					if (id < minId) minId = id;
+				}
+				brokenToRoot.add(minId);
+				break;
+			}
+			seen.add(currParent);
+			currParent = byId.get(currParent)!.parentId;
+		}
+	}
+
+	for (const node of byId.values()) {
+		const parentKey =
+			!brokenToRoot.has(node.id) && node.parentId && byId.has(node.parentId)
+				? node.parentId
+				: null;
 		let list = map.get(parentKey);
 		if (!list) {
 			list = [];

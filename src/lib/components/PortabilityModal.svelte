@@ -52,12 +52,13 @@
 		}
 		busy = true;
 		try {
-			const bodies = await vault.getAllDecryptedBodiesForBackup();
+			const { bodies, attachments } = await vault.getAllDecryptedDataForBackup();
 			const content = await createAoniKeepBackup(
 				vault.nodes,
 				bodies,
 				containerName,
 				backupEncrypted ? backupPassword : undefined,
+				attachments,
 			);
 			const date = new Date().toISOString().slice(0, 10);
 			triggerTextDownload(
@@ -65,7 +66,7 @@
 				content,
 				'application/json;charset=utf-8',
 			);
-			statusMsg = 'Backup .aonikeep exportado correctamente.';
+			statusMsg = `Backup .aonikeep exportado (${vault.nodes.length} notas, ${attachments.length} adjuntos).`;
 			backupPassword = '';
 		} catch (err) {
 			errorMsg = err instanceof Error ? err.message : 'Error al exportar backup.';
@@ -120,6 +121,8 @@
 			const lower = file.name.toLowerCase();
 			let importedRoots: ImportedTreeNode[] = [];
 
+			let importedAttachments: import('../portability/aonikeepBackup.js').ExportedAttachmentRecord[] = [];
+
 			if (lower.endsWith('.aonikeep')) {
 				const text = await file.text();
 				let payload;
@@ -138,6 +141,7 @@
 					}
 				}
 				importedRoots = flatBackupToImportedTree(payload.nodes);
+				importedAttachments = payload.attachments ?? [];
 			} else if (lower.endsWith('.ctd')) {
 				const xml = await file.text();
 				importedRoots = parseCherryTreeCtd(xml);
@@ -166,7 +170,12 @@
 				);
 			}
 
-			const count = await insertImportedTreeIntoVault(vault, importedRoots, null);
+			const count = await insertImportedTreeIntoVault(
+				vault,
+				importedRoots,
+				null,
+				importedAttachments,
+			);
 			statusMsg = `Se importaron ${count} nota(s) desde "${file.name}".`;
 		} catch (err) {
 			errorMsg = err instanceof Error ? err.message : 'No se pudo importar el archivo.';

@@ -1,6 +1,14 @@
+import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
+import { VaultDb } from '../storage/vaultDb.js';
+import { VaultStore } from '../stores/vault.svelte.js';
 import type { NodeMeta } from '../types.js';
-import { createAoniKeepBackup, parseAoniKeepBackup } from './aonikeepBackup.js';
+import {
+	createAoniKeepBackup,
+	flatBackupToImportedTree,
+	insertImportedTreeIntoVault,
+	parseAoniKeepBackup,
+} from './aonikeepBackup.js';
 import { exportSubtreeToHtml, exportSubtreeToMarkdown } from './exporters.js';
 import { parseCherryTreeCtd, parseJoplinJex, parseStandardNotesJson } from './importers.js';
 
@@ -146,5 +154,62 @@ describe('portability (backup, importers & exporters)', () => {
 		const html = exportSubtreeToHtml(sampleNodes, sampleBodies, 'n1', true);
 		expect(html).toContain('<strong>importante</strong>');
 		expect(html).toContain('type="checkbox"');
+	});
+
+	it('includes attachments in .aonikeep backup and remaps internal node/attachment links on import', async () => {
+		const attBytes = new Uint8Array(new ArrayBuffer(3));
+		attBytes.set([9, 8, 7]);
+		const bodiesWithLinks = new Map<string, string>([
+			['n1', 'Ver [Hijo](aonikeep://node/n2) y ![foto](aonikeep://attachment/att1)'],
+			['n2', 'Contenido hijo'],
+		]);
+
+		const raw = await createAoniKeepBackup(
+			sampleNodes,
+			bodiesWithLinks,
+			'Personal',
+			'backup-pass-123',
+			[
+				{
+					meta: {
+						id: 'att1',
+						nodeId: 'n1',
+						name: 'foto.png',
+						mimeType: 'image/png',
+						size: 3,
+						sha256: 'abc',
+						createdAt: 1000,
+					},
+					bytes: attBytes,
+				},
+			],
+			1000,
+		);
+
+		const parsed = await parseAoniKeepBackup(raw, 'backup-pass-123');
+		expect(parsed.attachments).toHaveLength(1);
+
+		const targetDb = new VaultDb(`imp-${crypto.randomUUID()}`);
+		const targetVault = new VaultStore(targetDb);
+		await targetVault.createVault('target-pass-123');
+
+		const roots = flatBackupToImportedTree(parsed.nodes);
+		const importedCount = await insertImportedTreeIntoVault(
+			targetVault,
+			roots,
+			null,
+			parsed.attachments ?? [],
+		);
+		expect(importedCount).toBe(2);
+
+		const importedRoot = targetVault.nodes.find((n) => n.title === 'Raíz')!;
+		const importedChild = targetVault.nodes.find((n) => n.title === 'Hijo')!;
+		expect(importedRoot.attachmentIds).toHaveLength(1);
+		const newAttId = importedRoot.attachmentIds[0];
+
+		await targetVault.selectNode(importedRoot.id);
+		expect(targetVault.selectedBody?.content).toContain(`aonikeep://node/${importedChild.id}`);
+		expect(targetVault.selectedBody?.content).toContain(`aonikeep://attachment/${newAttId}`);
+		expect(targetVault.selectedBody?.content).not.toContain('aonikeep://node/n2');
 	});
 });

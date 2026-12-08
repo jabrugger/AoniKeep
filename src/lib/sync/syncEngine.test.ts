@@ -9,6 +9,7 @@ import type { RemoteFileMeta, SyncAdapter } from './types.js';
 class InMemorySyncAdapter implements SyncAdapter {
 	readonly kind = 'memory' as const;
 	private files = new Map<string, { text?: string; bytes?: Uint8Array<ArrayBuffer>; updatedAt: number }>();
+	onBeforePutText?: (path: string) => Promise<void>;
 
 	isConnected(): boolean {
 		return true;
@@ -26,6 +27,7 @@ class InMemorySyncAdapter implements SyncAdapter {
 	}
 
 	async putText(path: string, content: string): Promise<void> {
+		if (this.onBeforePutText) await this.onBeforePutText(path);
 		this.files.set(path, { text: content, updatedAt: Date.now() });
 	}
 
@@ -260,11 +262,154 @@ describe('syncEngine (E2EE granular sync & conflict resolution)', () => {
 		expect(await dbA.getAttachment(key, 'att-del')).toBeNull();
 
 		await syncVault(dbA, key, remote, {});
-		expect(remote.getRawText('blobs/att-del.enc')).toBeUndefined();
+		const tombstone = JSON.parse(remote.getRawText('blobs/att-del.enc')!) as { deleted?: boolean };
+		expect(tombstone.deleted).toBe(true);
 
 		// Subsequent sync must NOT resurrect it
 		const res2 = await syncVault(dbA, key, remote, {});
 		expect(res2.summary.pulledBlobs).toBe(0);
 		expect(await dbA.getAttachment(key, 'att-del')).toBeNull();
+	});
+
+	it('does NOT lose edits written locally while a node upload is in flight (Bug 1)', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`race-a-${crypto.randomUUID()}`);
+		const { meta, key } = await createVaultMeta('race-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+
+		const now = Date.now();
+		await dbA.saveNodeMeta(
+			key,
+			{
+				id: 'n1',
+				parentId: null,
+				order: 0,
+				title: 'Nota',
+				icon: null,
+				color: null,
+				isReadOnly: false,
+				isProtected: false,
+				attachmentIds: [],
+				createdAt: now,
+				updatedAt: now,
+				deletedAt: null,
+				rev: 1,
+			},
+			true,
+		);
+		await dbA.saveNodeBody(key, { id: 'n1', content: 'versión antes del sync', updatedAt: now, rev: 1 }, true);
+
+		// Simulate user typing a newer edit WHILE nodes/n1.enc is uploading
+		let simulated = false;
+		remote.onBeforePutText = async (path) => {
+			if (path === 'nodes/n1.enc' && !simulated) {
+				simulated = true;
+				await dbA.saveNodeBody(
+					key,
+					{ id: 'n1', content: 'versión escrita DURANTE el sync', updatedAt: now + 500, rev: 2 },
+					true,
+				);
+			}
+		};
+
+		const first = await syncVault(dbA, key, remote, {});
+		// Local must still hold the edit typed during sync AND remain dirty
+		const bodyAfterFirst = await dbA.getNodeBody(key, 'n1');
+		expect(bodyAfterFirst?.content).toBe('versión escrita DURANTE el sync');
+		const rawBodyAfterFirst = await dbA.getRawNodeBodyRecord('n1');
+		expect(rawBodyAfterFirst?.dirty).toBe(true);
+
+		// Second sync uploads the concurrent edit cleanly
+		await syncVault(dbA, key, remote, first.syncedNodeRevs);
+		const rawBodyAfterSecond = await dbA.getRawNodeBodyRecord('n1');
+		expect(rawBodyAfterSecond?.dirty).toBe(false);
+	});
+
+	it('propagates attachment deletion from device A to device B without B re-uploading it (Bug 2)', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`att2-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`att2-b-${crypto.randomUUID()}`);
+		const { meta, key: keyA } = await createVaultMeta('att2-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'att2-pass');
+
+		const bytes = new Uint8Array(new ArrayBuffer(2));
+		bytes.set([7, 8]);
+		await dbA.saveAttachment(
+			keyA,
+			{ id: 'a1', nodeId: 'n1', name: 'img.png', mimeType: 'image/png', size: 2, sha256: 'x', createdAt: Date.now() },
+			bytes,
+			true,
+		);
+
+		// A pushes -> B pulls
+		let revsA = (await syncVault(dbA, keyA, remote, {})).syncedNodeRevs;
+		let revsB = (await syncVault(dbB, keyB, remote, {})).syncedNodeRevs;
+		expect(await dbB.getAttachment(keyB, 'a1')).not.toBeNull();
+
+		// A deletes attachment -> pushes tombstone -> B syncs
+		await dbA.markAttachmentDeleted('a1');
+		revsA = (await syncVault(dbA, keyA, remote, revsA)).syncedNodeRevs;
+		revsB = (await syncVault(dbB, keyB, remote, revsB)).syncedNodeRevs;
+
+		// B must have deleted it and NOT re-uploaded it
+		expect(await dbB.getAttachment(keyB, 'a1')).toBeNull();
+		const remoteTomb = JSON.parse(remote.getRawText('blobs/a1.enc')!) as { deleted?: boolean };
+		expect(remoteTomb.deleted).toBe(true);
+	});
+
+	it('propagates permanent purge so deleted notes never return to trash (Bug 3)', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`purge-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`purge-b-${crypto.randomUUID()}`);
+		const { meta, key: keyA } = await createVaultMeta('purge-pass', { iterations: 1000, protectedPin: '1234' });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'purge-pass');
+
+		const now = Date.now();
+		await dbA.saveNodeMeta(
+			keyA,
+			{
+				id: 'p1',
+				parentId: null,
+				order: 0,
+				title: 'A purgar',
+				icon: null,
+				color: null,
+				isReadOnly: false,
+				isProtected: false,
+				attachmentIds: [],
+				createdAt: now,
+				updatedAt: now,
+				deletedAt: now,
+				rev: 1,
+			},
+			true,
+		);
+
+		let revsA = (await syncVault(dbA, keyA, remote, {})).syncedNodeRevs;
+		let revsB = (await syncVault(dbB, keyB, remote, {})).syncedNodeRevs;
+
+		// Verify PIN hash was stripped from remote vault.meta.json
+		const remoteVaultMeta = JSON.parse(remote.getRawText('vault.meta.json')!) as {
+			protectedPinHash: string | null;
+			protectedPinSalt: string | null;
+		};
+		expect(remoteVaultMeta.protectedPinHash).toBeNull();
+		expect(remoteVaultMeta.protectedPinSalt).toBeNull();
+
+		// A permanently purges p1 -> syncs -> B syncs -> p1 is gone from both forever
+		await dbA.purgeNodePermanently('p1', true);
+		revsA = (await syncVault(dbA, keyA, remote, revsA)).syncedNodeRevs;
+		revsB = (await syncVault(dbB, keyB, remote, revsB)).syncedNodeRevs;
+
+		expect(await dbA.getAllNodeMeta(keyA)).toHaveLength(0);
+		expect(await dbB.getAllNodeMeta(keyB)).toHaveLength(0);
+
+		// Another sync must NOT bring p1 back
+		await syncVault(dbA, keyA, remote, revsA);
+		expect(await dbA.getAllNodeMeta(keyA)).toHaveLength(0);
 	});
 });

@@ -93,8 +93,9 @@ export class VaultDb {
 	async getAllNodeMeta(key: CryptoKey): Promise<NodeMeta[]> {
 		const db = await this.dbPromise;
 		const records = await db.getAll('node_meta');
+		const visible = records.filter((rec) => !rec.purged);
 		const decrypted = await Promise.all(
-			records.map((rec) => decryptJson<NodeMeta>(key, rec.envelope)),
+			visible.map((rec) => decryptJson<NodeMeta>(key, rec.envelope)),
 		);
 		return decrypted;
 	}
@@ -214,6 +215,11 @@ export class VaultDb {
 		return db.getAll('node_meta');
 	}
 
+	async getRawNodeMetaRecord(id: string): Promise<StoredNodeMetaRecord | undefined> {
+		const db = await this.dbPromise;
+		return db.get('node_meta', id);
+	}
+
 	async getRawNodeBodyRecord(id: string): Promise<StoredNodeBodyRecord | undefined> {
 		const db = await this.dbPromise;
 		return db.get('node_body', id);
@@ -278,20 +284,31 @@ export class VaultDb {
 		await db.delete('node_revisions', id);
 	}
 
-	async purgeNodePermanently(nodeId: string): Promise<void> {
+	async purgeNodePermanently(nodeId: string, dirty = true): Promise<void> {
 		const db = await this.dbPromise;
-		const [atts, revs] = await Promise.all([
+		const [existingMeta, atts, revs] = await Promise.all([
+			db.get('node_meta', nodeId),
 			db.getAllKeysFromIndex('attachments', 'by-node', nodeId),
 			db.getAllKeysFromIndex('node_revisions', 'by-node', nodeId),
 		]);
 		const tx = db.transaction(['node_meta', 'node_body', 'attachments', 'node_revisions'], 'readwrite');
-		await Promise.all([
-			tx.objectStore('node_meta').delete(nodeId),
+		const ops: Promise<unknown>[] = [
 			tx.objectStore('node_body').delete(nodeId),
 			...atts.map((k) => tx.objectStore('attachments').delete(k)),
 			...revs.map((k) => tx.objectStore('node_revisions').delete(k)),
-			tx.done,
-		]);
+		];
+		if (existingMeta) {
+			ops.push(
+				tx.objectStore('node_meta').put({
+					...existingMeta,
+					updatedAt: Date.now(),
+					dirty,
+					deleted: true,
+					purged: true,
+				}),
+			);
+		}
+		await Promise.all([...ops, tx.done]);
 	}
 
 	async clearAll(): Promise<void> {
