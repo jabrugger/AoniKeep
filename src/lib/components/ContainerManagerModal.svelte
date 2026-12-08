@@ -3,6 +3,7 @@
 	import { verifyAndUnlockVault } from '../crypto/vaultCrypto.js';
 	import { containers, type ContainerEntry } from '../stores/containers.svelte.js';
 	import { syncManager } from '../stores/sync.svelte.js';
+	import type { GoogleDriveSpace } from '../sync/types.js';
 
 	interface Props {
 		onclose: () => void;
@@ -22,6 +23,7 @@
 	// Link existing container from Google Drive state
 	let linkName = $state('');
 	let linkIcon = $state('☁️');
+	let linkSpace = $state<GoogleDriveSpace>('appDataFolder');
 	let linkFolder = $state('');
 	let linkClientId = $state('');
 	let linkManualToken = $state('');
@@ -53,6 +55,7 @@
 		try {
 			const { vaultMeta, accessToken } = await syncManager.fetchRemoteVaultMetaFromGoogleDrive({
 				folderName: linkFolder.trim(),
+				space: linkSpace,
 				googleClientId: linkClientId.trim(),
 				manualToken: linkManualToken.trim() || undefined,
 			});
@@ -71,6 +74,7 @@
 			syncManager.updateConfig(entry.id, entry.name, {
 				provider: 'google-drive',
 				googleClientId: linkClientId.trim(),
+				googleDriveSpace: linkSpace,
 				folderName: linkFolder.trim(),
 				autoSync: true,
 			});
@@ -179,6 +183,10 @@
 					Abrir un contenedor existente sincronizado en Google Drive (con la misma clave maestra)
 				</div>
 				<div class="field-grid">
+					<select bind:value={linkSpace} disabled={linking}>
+						<option value="appDataFolder">🔒 Oculto en Drive (appDataFolder)</option>
+						<option value="drive">📁 Carpeta visible en "Mi unidad"</option>
+					</select>
 					<input
 						type="text"
 						bind:value={linkFolder}
@@ -370,6 +378,7 @@
 
 	.input-row input,
 	.field-grid input,
+	.field-grid select,
 	.full-input {
 		flex: 1;
 		padding: 8px 10px;

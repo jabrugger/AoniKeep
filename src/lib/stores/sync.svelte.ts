@@ -1,6 +1,6 @@
 import { GoogleDriveAdapter, requestGoogleDriveToken } from '../sync/googleDriveAdapter.js';
 import { loadContainerSyncConfig, saveContainerSyncConfig } from '../sync/syncConfig.js';
-import type { ContainerSyncConfig, SyncStatus, SyncSummary } from '../sync/types.js';
+import type { ContainerSyncConfig, GoogleDriveSpace, SyncStatus, SyncSummary } from '../sync/types.js';
 import type { VaultMeta } from '../types.js';
 import type { VaultStore } from './vault.svelte.js';
 
@@ -45,6 +45,9 @@ class SyncManager {
 		if (adapter && patch.folderName) {
 			adapter.setFolderName(patch.folderName);
 		}
+		if (adapter && patch.googleDriveSpace) {
+			adapter.setSpace(patch.googleDriveSpace);
+		}
 		return next;
 	}
 
@@ -52,7 +55,7 @@ class SyncManager {
 		let adapter = this.adapters.get(containerId);
 		if (!adapter) {
 			const cfg = this.getConfig(containerId, containerName);
-			adapter = new GoogleDriveAdapter(cfg.folderName);
+			adapter = new GoogleDriveAdapter(cfg.folderName, null, cfg.googleDriveSpace);
 			this.adapters.set(containerId, adapter);
 		}
 		return adapter;
@@ -70,9 +73,10 @@ class SyncManager {
 	async connectGoogleDrive(containerId: string, containerName: string): Promise<void> {
 		this.errorByContainer = { ...this.errorByContainer, [containerId]: null };
 		const cfg = this.getConfig(containerId, containerName);
-		const token = await requestGoogleDriveToken(cfg.googleClientId);
+		const token = await requestGoogleDriveToken(cfg.googleClientId, cfg.googleDriveSpace);
 		const adapter = this.getOrCreateAdapter(containerId, containerName);
 		adapter.setFolderName(cfg.folderName);
+		adapter.setSpace(cfg.googleDriveSpace);
 		adapter.setAccessToken(token);
 		this.connectedByContainer = { ...this.connectedByContainer, [containerId]: true };
 	}
@@ -82,6 +86,7 @@ class SyncManager {
 		const adapter = this.getOrCreateAdapter(containerId, containerName);
 		const cfg = this.getConfig(containerId, containerName);
 		adapter.setFolderName(cfg.folderName);
+		adapter.setSpace(cfg.googleDriveSpace);
 		adapter.setAccessToken(trimmed || null);
 		this.connectedByContainer = { ...this.connectedByContainer, [containerId]: Boolean(trimmed) };
 		this.errorByContainer = { ...this.errorByContainer, [containerId]: null };
@@ -100,13 +105,15 @@ class SyncManager {
 	 */
 	async fetchRemoteVaultMetaFromGoogleDrive(options: {
 		folderName: string;
+		space?: GoogleDriveSpace;
 		googleClientId?: string;
 		manualToken?: string;
 	}): Promise<{ vaultMeta: VaultMeta; accessToken: string }> {
+		const space = options.space ?? 'appDataFolder';
 		const accessToken = options.manualToken?.trim()
 			? options.manualToken.trim()
-			: await requestGoogleDriveToken(options.googleClientId ?? '');
-		const adapter = new GoogleDriveAdapter(options.folderName, accessToken);
+			: await requestGoogleDriveToken(options.googleClientId ?? '', space);
+		const adapter = new GoogleDriveAdapter(options.folderName, accessToken, space);
 		const raw = await adapter.getText('vault.meta.json');
 		if (!raw) {
 			throw new Error(

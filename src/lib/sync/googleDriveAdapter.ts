@@ -1,8 +1,9 @@
-import type { RemoteFileMeta, SyncAdapter } from './types.js';
+import type { GoogleDriveSpace, RemoteFileMeta, SyncAdapter } from './types.js';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
-const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+const SCOPE_DRIVE_FILE = 'https://www.googleapis.com/auth/drive.file';
+const SCOPE_APP_DATA = 'https://www.googleapis.com/auth/drive.appdata';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 
 function pathToDriveName(path: string): string {
@@ -29,12 +30,17 @@ interface DriveFileEntry {
  * Loads Google Identity Services (GIS) lazily and requests an OAuth 2.0 access token
  * scoped strictly to `drive.file` (files created by AoniKeep).
  */
-export async function requestGoogleDriveToken(clientId: string): Promise<string> {
+export async function requestGoogleDriveToken(
+	clientId: string,
+	space: GoogleDriveSpace = 'appDataFolder',
+): Promise<string> {
 	if (!clientId.trim()) {
 		throw new Error('Configurá tu Google OAuth Client ID primero.');
 	}
 
 	await ensureGisLoaded();
+
+	const scope = space === 'appDataFolder' ? SCOPE_APP_DATA : SCOPE_DRIVE_FILE;
 
 	return new Promise<string>((resolve, reject) => {
 		const googleObj = (
@@ -61,7 +67,7 @@ export async function requestGoogleDriveToken(clientId: string): Promise<string>
 
 		const client = oauth2.initTokenClient({
 			client_id: clientId.trim(),
-			scope: DRIVE_SCOPE,
+			scope,
 			callback: (resp) => {
 				if (resp.error || !resp.access_token) {
 					reject(new Error(resp.error || 'Autorización de Google cancelada.'));
@@ -104,12 +110,18 @@ export class GoogleDriveAdapter implements SyncAdapter {
 
 	private accessToken: string | null = null;
 	private folderName: string;
+	private space: GoogleDriveSpace;
 	private folderId: string | null = null;
 	private fileIdByPath = new Map<string, string>();
 
-	constructor(folderName: string, accessToken?: string | null) {
+	constructor(
+		folderName: string,
+		accessToken?: string | null,
+		space: GoogleDriveSpace = 'appDataFolder',
+	) {
 		this.folderName = folderName.trim() || 'AoniKeep';
 		this.accessToken = accessToken ?? null;
+		this.space = space;
 	}
 
 	setAccessToken(token: string | null): void {
@@ -127,6 +139,18 @@ export class GoogleDriveAdapter implements SyncAdapter {
 			this.folderId = null;
 			this.fileIdByPath.clear();
 		}
+	}
+
+	setSpace(space: GoogleDriveSpace): void {
+		if (space !== this.space) {
+			this.space = space;
+			this.folderId = null;
+			this.fileIdByPath.clear();
+		}
+	}
+
+	private spacesParam(): string {
+		return this.space === 'appDataFolder' ? '&spaces=appDataFolder' : '';
 	}
 
 	isConnected(): boolean {
@@ -152,8 +176,10 @@ export class GoogleDriveAdapter implements SyncAdapter {
 	private async ensureFolder(): Promise<string> {
 		if (this.folderId) return this.folderId;
 
-		const q = `name='${escapeDriveQuery(this.folderName)}' and mimeType='${FOLDER_MIME}' and trashed=false`;
-		const listUrl = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=1`;
+		const parentFilter =
+			this.space === 'appDataFolder' ? "'appDataFolder' in parents and " : '';
+		const q = `${parentFilter}name='${escapeDriveQuery(this.folderName)}' and mimeType='${FOLDER_MIME}' and trashed=false`;
+		const listUrl = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=1${this.spacesParam()}`;
 		const listRes = await this.authedFetch(listUrl);
 		const data = (await listRes.json()) as { files?: DriveFileEntry[] };
 		if (data.files && data.files.length > 0) {
@@ -161,13 +187,18 @@ export class GoogleDriveAdapter implements SyncAdapter {
 			return this.folderId;
 		}
 
+		const createBody: Record<string, unknown> = {
+			name: this.folderName,
+			mimeType: FOLDER_MIME,
+		};
+		if (this.space === 'appDataFolder') {
+			createBody.parents = ['appDataFolder'];
+		}
+
 		const createRes = await this.authedFetch(`${DRIVE_API}/files?fields=id`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				name: this.folderName,
-				mimeType: FOLDER_MIME,
-			}),
+			body: JSON.stringify(createBody),
 		});
 		const created = (await createRes.json()) as { id: string };
 		this.folderId = created.id;
@@ -181,7 +212,7 @@ export class GoogleDriveAdapter implements SyncAdapter {
 
 		do {
 			const q = `'${folderId}' in parents and trashed=false`;
-			let url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,modifiedTime,size,md5Checksum)&pageSize=1000`;
+			let url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,modifiedTime,size,md5Checksum)&pageSize=1000${this.spacesParam()}`;
 			if (pageToken) url += `&pageToken=${encodeURIComponent(pageToken)}`;
 
 			const res = await this.authedFetch(url);
@@ -212,7 +243,7 @@ export class GoogleDriveAdapter implements SyncAdapter {
 		const driveName = pathToDriveName(path);
 		const q = `'${folderId}' in parents and name='${escapeDriveQuery(driveName)}' and trashed=false`;
 		const res = await this.authedFetch(
-			`${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id)&pageSize=1`,
+			`${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id)&pageSize=1${this.spacesParam()}`,
 		);
 		const data = (await res.json()) as { files?: DriveFileEntry[] };
 		const id = data.files?.[0]?.id ?? null;

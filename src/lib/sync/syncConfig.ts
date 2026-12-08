@@ -11,6 +11,7 @@ export function loadContainerSyncConfig(
 	const defaults: ContainerSyncConfig = {
 		provider: 'google-drive',
 		googleClientId: '',
+		googleDriveSpace: 'appDataFolder',
 		folderName: `AoniKeep - ${containerName}`,
 		autoSync: true,
 		intervalMinutes: 5,

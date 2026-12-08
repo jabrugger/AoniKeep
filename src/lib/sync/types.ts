@@ -58,9 +58,12 @@ export interface SyncSummary {
 
 export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
 
+export type GoogleDriveSpace = 'appDataFolder' | 'drive';
+
 export interface ContainerSyncConfig {
 	provider: 'none' | 'google-drive';
 	googleClientId: string;
+	googleDriveSpace: GoogleDriveSpace;
 	folderName: string;
 	autoSync: boolean;
 	intervalMinutes: number;

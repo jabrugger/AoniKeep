@@ -29,6 +29,7 @@
 	function saveFields() {
 		cfg = syncManager.updateConfig(containerId, containerName, {
 			googleClientId: cfg.googleClientId,
+			googleDriveSpace: cfg.googleDriveSpace,
 			folderName: cfg.folderName,
 			autoSync: cfg.autoSync,
 		});
@@ -94,6 +95,17 @@
 			</div>
 
 			<label class="field">
+				<span>Ubicación en Google Drive</span>
+				<select
+					bind:value={cfg.googleDriveSpace}
+					disabled={connected}
+					onchange={saveFields}>
+					<option value="appDataFolder">🔒 Oculto (appDataFolder — recomendado, no aparece en "Mi unidad")</option>
+					<option value="drive">📁 Carpeta visible en "Mi unidad"</option>
+				</select>
+			</label>
+
+			<label class="field">
 				<span>Carpeta en Google Drive (independiente para este contenedor)</span>
 				<input
 					type="text"
@@ -103,7 +115,7 @@
 			</label>
 
 			<label class="field">
-				<span>Google OAuth Client ID (alcance <code>drive.file</code>)</span>
+				<span>Google OAuth Client ID (alcance <code>{cfg.googleDriveSpace === 'appDataFolder' ? 'drive.appdata' : 'drive.file'}</code>)</span>
 				<input
 					type="text"
 					bind:value={cfg.googleClientId}
@@ -247,7 +259,8 @@
 		color: var(--fg-secondary);
 	}
 
-	.field input {
+	.field input,
+	.field select {
 		padding: 8px 10px;
 		border-radius: 8px;
 		border: 1px solid var(--border-strong);

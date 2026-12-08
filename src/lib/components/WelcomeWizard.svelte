@@ -14,6 +14,7 @@
 	} from '../portability/importers.js';
 	import { containers } from '../stores/containers.svelte.js';
 	import { syncManager } from '../stores/sync.svelte.js';
+	import type { GoogleDriveSpace } from '../sync/types.js';
 
 	type Step = 'choose' | 'create' | 'drive' | 'import';
 
@@ -31,6 +32,7 @@
 	let newPin = $state('');
 
 	// 2. Open from Google Drive
+	let driveSpace = $state<GoogleDriveSpace>('appDataFolder');
 	let driveFolder = $state('AoniKeep - Personal');
 	let driveTabName = $state('');
 	let driveClientId = $state('');
@@ -97,6 +99,7 @@
 		try {
 			const { vaultMeta, accessToken } = await syncManager.fetchRemoteVaultMetaFromGoogleDrive({
 				folderName: driveFolder.trim(),
+				space: driveSpace,
 				googleClientId: driveClientId.trim(),
 				manualToken: driveManualToken.trim() || undefined,
 			});
@@ -113,6 +116,7 @@
 			syncManager.updateConfig(entry.id, entry.name, {
 				provider: 'google-drive',
 				googleClientId: driveClientId.trim(),
+				googleDriveSpace: driveSpace,
 				folderName: driveFolder.trim(),
 				autoSync: true,
 			});
@@ -303,6 +307,14 @@
 					<button type="button" class="back-btn" onclick={() => goStep('choose')}>← Volver</button>
 					<strong>Abrir desde Google Drive</strong>
 				</div>
+
+				<label class="field">
+					<span>Ubicación en Google Drive</span>
+					<select bind:value={driveSpace} disabled={busy}>
+						<option value="appDataFolder">🔒 Oculto en Drive (appDataFolder)</option>
+						<option value="drive">📁 Carpeta visible en "Mi unidad"</option>
+					</select>
+				</label>
 
 				<label class="field">
 					<span>Carpeta en Google Drive</span>
@@ -541,7 +553,8 @@
 		color: var(--fg-muted);
 	}
 
-	.field input {
+	.field input,
+	.field select {
 		width: 100%;
 		padding: 9px 11px;
 		border-radius: 9px;
