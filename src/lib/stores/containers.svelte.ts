@@ -19,6 +19,7 @@ interface PersistedRegistry {
 const REGISTRY_KEY = 'aonikeep-containers-v1';
 
 export class ContainersStore {
+	ready = $state(false);
 	containers = $state<ContainerEntry[]>([]);
 	openTabIds = $state<string[]>([]);
 	activeId = $state<string | null>(null);
@@ -86,17 +87,28 @@ export class ContainersStore {
 		}
 
 		if (!loaded || !Array.isArray(loaded.containers) || loaded.containers.length === 0) {
-			const defaultEntry: ContainerEntry = {
-				id: 'default',
-				name: 'Personal',
-				icon: '🌲',
-				dbName: 'aonikeep-vault',
-				createdAt: Date.now(),
-			};
-			this.containers = [defaultEntry];
-			this.openTabIds = [defaultEntry.id];
-			this.activeId = defaultEntry.id;
-			this.persist();
+			// Check if a legacy 'aonikeep-vault' already exists in IndexedDB; if not, stay empty so WelcomeWizard opens.
+			const legacyDb = this.dbFactory('aonikeep-vault');
+			const legacyMeta = await legacyDb.getVaultMeta();
+			await legacyDb.close();
+
+			if (legacyMeta) {
+				const defaultEntry: ContainerEntry = {
+					id: 'default',
+					name: 'Personal',
+					icon: '🌲',
+					dbName: 'aonikeep-vault',
+					createdAt: legacyMeta.createdAt || Date.now(),
+				};
+				this.containers = [defaultEntry];
+				this.openTabIds = [defaultEntry.id];
+				this.activeId = defaultEntry.id;
+				this.persist();
+			} else {
+				this.containers = [];
+				this.openTabIds = [];
+				this.activeId = null;
+			}
 		} else {
 			this.containers = loaded.containers;
 			const validIds = new Set(loaded.containers.map((c) => c.id));
@@ -110,13 +122,13 @@ export class ContainersStore {
 					: this.openTabIds[0];
 		}
 
-		// Create VaultStore instances for all open tabs and initialize the active one immediately.
 		for (const tab of this.openTabs) {
 			this.getOrCreateStore(tab);
 		}
 		if (this.activeId) {
 			await this.ensureInitialized(this.activeId);
 		}
+		this.ready = true;
 	}
 
 	private async ensureInitialized(id: string): Promise<void> {

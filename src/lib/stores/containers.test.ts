@@ -13,7 +13,12 @@ describe('ContainersStore (multi-vault tabs)', () => {
 		const manager = new ContainersStore((dbName) => new VaultDb(prefix + dbName));
 		await manager.init();
 
-		// Default container "Personal"
+		// Fresh install starts empty so the WelcomeWizard is shown
+		expect(manager.ready).toBe(true);
+		expect(manager.containers).toHaveLength(0);
+
+		// Create first container "Personal"
+		await manager.createContainer('Personal', '🌲');
 		expect(manager.containers).toHaveLength(1);
 		expect(manager.activeContainer?.name).toBe('Personal');
 		const personalVault = manager.activeVault!;
@@ -57,6 +62,7 @@ describe('ContainersStore (multi-vault tabs)', () => {
 		const prefixB = `devB-${crypto.randomUUID()}-`;
 		const devA = new ContainersStore((dbName) => new VaultDb(prefixA + dbName));
 		await devA.init();
+		await devA.createContainer('Trabajo', '💼');
 		await devA.activeVault!.createVault('clave-compartida-2026');
 		const remoteMeta = devA.activeVault!.vaultMeta!;
 
@@ -68,7 +74,7 @@ describe('ContainersStore (multi-vault tabs)', () => {
 		await expect(
 			devB.linkRemoteContainer('Trabajo Sync', '☁️', remoteMeta, 'clave-erronea'),
 		).rejects.toThrow();
-		expect(devB.containers).toHaveLength(1);
+		expect(devB.containers).toHaveLength(0);
 
 		// Correct password links, unlocks and shares the same vaultId
 		const { entry, store } = await devB.linkRemoteContainer(

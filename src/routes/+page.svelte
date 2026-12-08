@@ -14,6 +14,7 @@
 	import SyncModal from '../lib/components/SyncModal.svelte';
 	import TreeSidebar from '../lib/components/TreeSidebar.svelte';
 	import VaultLockScreen from '../lib/components/VaultLockScreen.svelte';
+	import WelcomeWizard from '../lib/components/WelcomeWizard.svelte';
 	import WysiwygEditor from '../lib/components/WysiwygEditor.svelte';
 	import type { GlobalSearchHit } from '../lib/search/globalSearch.js';
 	import { containers } from '../lib/stores/containers.svelte.js';
@@ -201,17 +202,22 @@
 </script>
 
 <div class="app-shell">
-	<ContainerTabBar
-		onbeforechange={flushPendingSave}
-		onopenmanager={() => {
-			flushPendingSave();
-			containerManagerOpen = true;
-		}} />
+	{#if !containers.ready}
+		<div class="loading-screen">Cargando AoniKeep…</div>
+	{:else if containers.containers.length === 0}
+		<WelcomeWizard />
+	{:else}
+		<ContainerTabBar
+			onbeforechange={flushPendingSave}
+			onopenmanager={() => {
+				flushPendingSave();
+				containerManagerOpen = true;
+			}} />
 
-	<div class="app-body">
-		{#if !activeVault || activeVault.status === 'loading'}
-			<div class="loading-screen">Cargando AoniKeep…</div>
-		{:else if activeVault.status === 'uninitialized' || activeVault.status === 'locked'}
+		<div class="app-body">
+			{#if !activeVault || activeVault.status === 'loading'}
+				<div class="loading-screen">Cargando AoniKeep…</div>
+			{:else if activeVault.status === 'uninitialized' || activeVault.status === 'locked'}
 			<VaultLockScreen
 				vault={activeVault}
 				containerName={activeContainer?.name ?? 'AoniKeep'}
@@ -433,6 +439,7 @@
 
 	{#if containerManagerOpen}
 		<ContainerManagerModal onclose={() => (containerManagerOpen = false)} />
+	{/if}
 	{/if}
 </div>
 
