@@ -9,6 +9,7 @@
 	import NodeHistoryModal from '../lib/components/NodeHistoryModal.svelte';
 	import NodeLinkModal from '../lib/components/NodeLinkModal.svelte';
 	import NodePropertiesBar from '../lib/components/NodePropertiesBar.svelte';
+	import PortabilityModal from '../lib/components/PortabilityModal.svelte';
 	import ProtectedGate from '../lib/components/ProtectedGate.svelte';
 	import SyncModal from '../lib/components/SyncModal.svelte';
 	import TreeSidebar from '../lib/components/TreeSidebar.svelte';
@@ -28,6 +29,7 @@
 	let nodeHistoryOpen = $state(false);
 	let containerHistoryOpen = $state(false);
 	let syncModalOpen = $state(false);
+	let portabilityOpen = $state(false);
 	let saveTimer: ReturnType<typeof setTimeout> | null = null;
 	let pendingSave: { store: VaultStore; id: string; content: string } | null = null;
 	let draftTitle = $state('');
@@ -47,7 +49,7 @@
 		draftTitle = activeVault?.selectedNode?.title ?? '';
 	});
 
-	function flushPendingSave() {
+	async function flushPendingSave(): Promise<void> {
 		if (saveTimer) {
 			clearTimeout(saveTimer);
 			saveTimer = null;
@@ -55,7 +57,12 @@
 		if (pendingSave) {
 			const { store, id, content } = pendingSave;
 			pendingSave = null;
-			void store.saveNodeContent(id, content);
+			await store.saveNodeContent(id, content);
+			await store.waitForPendingWrites();
+			return;
+		}
+		if (activeVault) {
+			await activeVault.waitForPendingWrites();
 		}
 	}
 
@@ -117,19 +124,19 @@
 		const id = store?.selectedNodeId;
 		if (!store || !id) return;
 		if (pendingSave && (pendingSave.store !== store || pendingSave.id !== id)) {
-			flushPendingSave();
+			void flushPendingSave();
 		}
 		pendingSave = { store, id, content };
 		if (saveTimer) clearTimeout(saveTimer);
 		saveTimer = setTimeout(() => {
-			flushPendingSave();
+			void flushPendingSave();
 		}, 180);
 	}
 
 	async function openInternalNode(targetNodeId: string) {
 		const store = activeVault;
 		if (!store) return;
-		flushPendingSave();
+		await flushPendingSave();
 		const trail = getBreadcrumb(store.nodes, targetNodeId);
 		for (let i = 0; i < trail.length - 1; i++) {
 			store.expandNode(trail[i].id);
@@ -283,6 +290,16 @@
 							<button
 								type="button"
 								class="top-btn"
+								title="Importar, Exportar y Backup (.aonikeep)"
+								onclick={() => {
+									flushPendingSave();
+									portabilityOpen = true;
+								}}>
+								📦
+							</button>
+							<button
+								type="button"
+								class="top-btn"
 								title="Historial y papelera de este contenedor"
 								onclick={() => {
 									flushPendingSave();
@@ -301,8 +318,8 @@
 								type="button"
 								class="top-btn"
 								title="Bloquear este contenedor"
-								onclick={() => {
-									flushPendingSave();
+								onclick={async () => {
+									await flushPendingSave();
 									activeVault.lock();
 								}}>
 								🔒 Bloquear
@@ -400,6 +417,13 @@
 					containerName={activeContainer.name}
 					vault={activeVault}
 					onclose={() => (syncModalOpen = false)} />
+			{/if}
+
+			{#if portabilityOpen && activeContainer}
+				<PortabilityModal
+					vault={activeVault}
+					containerName={activeContainer.name}
+					onclose={() => (portabilityOpen = false)} />
 			{/if}
 		{/if}
 	</div>

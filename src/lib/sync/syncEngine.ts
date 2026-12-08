@@ -131,10 +131,11 @@ export async function syncVault(
 		const metaObj = await decryptJson<NodeMeta>(key, metaRec.envelope);
 		const bodyObj = bodyRec ? await decryptJson<NodeBody>(key, bodyRec.envelope) : null;
 
-		const effectiveRev = forceRev ?? Math.max(metaObj.rev, bodyObj?.rev ?? 0);
+		const minNextRev = (syncedNodeRevs[id] ?? 0) + 1;
+		const effectiveRev = forceRev ?? Math.max(metaObj.rev, bodyObj?.rev ?? 0, minNextRev);
 		let metaEnvelope = metaRec.envelope;
-		if (forceRev && forceRev !== metaObj.rev) {
-			metaObj.rev = forceRev;
+		if (effectiveRev !== metaObj.rev) {
+			metaObj.rev = effectiveRev;
 			metaEnvelope = await encryptJson(key, metaObj);
 		}
 
@@ -277,11 +278,21 @@ export async function syncVault(
 		}
 	}
 
-	// 5. Reconcile encrypted attachment blobs
+	// 5. Reconcile encrypted attachment blobs (including deletion tombstones)
 	const localBlobs = await db.getAllRawAttachmentRecords();
-	const localBlobIds = new Set(localBlobs.map((b) => b.id));
+	const localBlobMap = new Map(localBlobs.map((b) => [b.id, b]));
 
 	for (const rec of localBlobs) {
+		if (rec.deleted) {
+			if (rec.dirty) {
+				if (remoteBlobIds.has(rec.id)) {
+					await adapter.deleteFile(blobPath(rec.id));
+					remoteBlobIds.delete(rec.id);
+				}
+				await db.putRawAttachmentRecord({ ...rec, dirty: false });
+			}
+			continue;
+		}
 		if (rec.dirty || !remoteBlobIds.has(rec.id)) {
 			const bundle: RemoteAttachmentBundle = {
 				version: 1,
@@ -299,7 +310,7 @@ export async function syncVault(
 	}
 
 	for (const remoteBlobId of remoteBlobIds) {
-		if (!localBlobIds.has(remoteBlobId)) {
+		if (!localBlobMap.has(remoteBlobId)) {
 			const raw = await adapter.getText(blobPath(remoteBlobId));
 			if (!raw) continue;
 			const bundle = JSON.parse(raw) as RemoteAttachmentBundle;

@@ -183,4 +183,88 @@ describe('syncEngine (E2EE granular sync & conflict resolution)', () => {
 		const conflictBody = await dbB.getNodeBody(keyB, conflictCopy!.id);
 		expect(conflictBody?.content).toBe('Edición offline de A');
 	});
+
+	it('propagates metadata-only edits even when body.rev was higher than meta.rev', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`rev-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`rev-b-${crypto.randomUUID()}`);
+
+		const { meta, key: keyA } = await createVaultMeta('rev-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'rev-pass');
+
+		const now = Date.now();
+		const baseMeta: NodeMeta = {
+			id: 'n1',
+			parentId: null,
+			order: 0,
+			title: 'Título original',
+			icon: null,
+			color: null,
+			isReadOnly: false,
+			isProtected: false,
+			attachmentIds: [],
+			createdAt: now,
+			updatedAt: now,
+			deletedAt: null,
+			rev: 1,
+		};
+		await dbA.saveNodeMeta(keyA, baseMeta, true);
+		await dbA.saveNodeBody(keyA, { id: 'n1', content: 'v5', updatedAt: now, rev: 5 }, true);
+
+		let revsA = (await syncVault(dbA, keyA, remote, {})).syncedNodeRevs;
+		let revsB = (await syncVault(dbB, keyB, remote, {})).syncedNodeRevs;
+		expect(revsA['n1']).toBe(5);
+
+		// Simulate metadata-only edit whose meta.rev was lower than body.rev (2 < 5)
+		await dbA.saveNodeMeta(keyA, { ...baseMeta, title: 'Título renombrado', rev: 2, updatedAt: now + 1000 }, true);
+		revsA = (await syncVault(dbA, keyA, remote, revsA)).syncedNodeRevs;
+		expect(revsA['n1']).toBeGreaterThan(5);
+
+		const pullB = await syncVault(dbB, keyB, remote, revsB);
+		expect(pullB.summary.pulledNodes).toBe(1);
+		const bMetas = await dbB.getAllNodeMeta(keyB);
+		expect(bMetas[0].title).toBe('Título renombrado');
+	});
+
+	it('propagates attachment deletion to remote and never re-downloads deleted blobs', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`del-att-${crypto.randomUUID()}`);
+		const { meta, key } = await createVaultMeta('att-del-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+
+		const bytes = new Uint8Array(new ArrayBuffer(3));
+		bytes.set([1, 2, 3]);
+		await dbA.saveAttachment(
+			key,
+			{
+				id: 'att-del',
+				nodeId: 'n1',
+				name: 'temp.bin',
+				mimeType: 'application/octet-stream',
+				size: 3,
+				sha256: 'xyz',
+				createdAt: Date.now(),
+			},
+			bytes,
+			true,
+		);
+
+		// Push attachment to remote
+		await syncVault(dbA, key, remote, {});
+		expect(remote.getRawText('blobs/att-del.enc')).toBeDefined();
+
+		// Mark deleted locally (tombstone) and sync again
+		await dbA.markAttachmentDeleted('att-del');
+		expect(await dbA.getAttachment(key, 'att-del')).toBeNull();
+
+		await syncVault(dbA, key, remote, {});
+		expect(remote.getRawText('blobs/att-del.enc')).toBeUndefined();
+
+		// Subsequent sync must NOT resurrect it
+		const res2 = await syncVault(dbA, key, remote, {});
+		expect(res2.summary.pulledBlobs).toBe(0);
+		expect(await dbA.getAttachment(key, 'att-del')).toBeNull();
+	});
 });

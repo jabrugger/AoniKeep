@@ -2,22 +2,22 @@
 	import { containers } from '../stores/containers.svelte.js';
 
 	interface Props {
-		onbeforechange?: () => void;
+		onbeforechange?: () => Promise<void> | void;
 		onopenmanager: () => void;
 	}
 
 	let { onbeforechange, onopenmanager }: Props = $props();
 
-	function handleSelect(id: string) {
+	async function handleSelect(id: string) {
 		if (containers.activeId === id) return;
-		onbeforechange?.();
-		void containers.selectTab(id);
+		await onbeforechange?.();
+		await containers.selectTab(id);
 	}
 
-	function handleClose(id: string, e: MouseEvent) {
+	async function handleClose(id: string, e: MouseEvent) {
 		e.stopPropagation();
-		onbeforechange?.();
-		void containers.closeTab(id);
+		await onbeforechange?.();
+		await containers.closeTab(id);
 	}
 </script>
 
@@ -33,11 +33,11 @@
 				role="tab"
 				aria-selected={isActive}
 				tabindex="0"
-				onclick={() => handleSelect(tab.id)}
+				onclick={() => void handleSelect(tab.id)}
 				onkeydown={(e) => {
 					if (e.key === 'Enter' || e.key === ' ') {
 						e.preventDefault();
-						handleSelect(tab.id);
+						void handleSelect(tab.id);
 					}
 				}}>
 				<span class="tab-icon" aria-hidden="true">{tab.icon}</span>
@@ -51,7 +51,7 @@
 						class="tab-close"
 						title={`Cerrar pestaña ${tab.name} (bloquea en memoria)`}
 						aria-label={`Cerrar ${tab.name}`}
-						onclick={(e) => handleClose(tab.id, e)}>
+						onclick={(e) => void handleClose(tab.id, e)}>
 						×
 					</button>
 				{/if}
@@ -73,8 +73,8 @@
 			type="button"
 			class="lock-all-btn"
 			title="Bloquear todos los contenedores"
-			onclick={() => {
-				onbeforechange?.();
+			onclick={async () => {
+				await onbeforechange?.();
 				containers.lockAll();
 			}}>
 			🔒 Todo

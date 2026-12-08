@@ -49,6 +49,7 @@ export class VaultStore {
 	private bodyCache = new Map<string, NodeBody>();
 	private objectUrlCache = new Map<string, string>();
 	private lastSnapshotAt = new Map<string, number>();
+	private inFlightWrites = new Set<Promise<unknown>>();
 	private autoLockTimer: ReturnType<typeof setTimeout> | null = null;
 
 	visibleTree = $derived<FlatTreeItem[]>(
@@ -140,6 +141,18 @@ export class VaultStore {
 		} else {
 			this.selectedNodeId = null;
 			this.selectedBody = null;
+		}
+	}
+
+	private trackWrite<T>(promise: Promise<T>): Promise<T> {
+		this.inFlightWrites.add(promise);
+		void promise.finally(() => this.inFlightWrites.delete(promise));
+		return promise;
+	}
+
+	async waitForPendingWrites(): Promise<void> {
+		while (this.inFlightWrites.size > 0) {
+			await Promise.allSettled(Array.from(this.inFlightWrites));
 		}
 	}
 
@@ -308,17 +321,21 @@ export class VaultStore {
 		id: string,
 		patch: Partial<Pick<NodeMeta, 'title' | 'icon' | 'color' | 'isReadOnly' | 'isProtected'>>,
 	): Promise<void> {
-		if (!this.key) return;
+		const key = this.key;
+		if (!key) return;
 		const idx = this.nodes.findIndex((n) => n.id === id);
 		if (idx === -1) return;
 		const current = this.nodes[idx];
+		const cachedBodyRev = this.bodyCache.get(id)?.rev ?? 0;
+		const nextRev = Math.max(current.rev, cachedBodyRev) + 1;
 		const updated: NodeMeta = {
 			...current,
 			...patch,
 			updatedAt: Date.now(),
-			rev: current.rev + 1,
+			rev: nextRev,
 		};
-		await this.db.saveNodeMeta(this.key, updated);
+		await this.trackWrite(this.db.saveNodeMeta(key, updated));
+		if (this.key !== key) return;
 		const copy = [...this.nodes];
 		copy[idx] = updated;
 		this.nodes = copy;
@@ -333,42 +350,51 @@ export class VaultStore {
 	}
 
 	async saveNodeContent(id: string, content: string): Promise<void> {
-		if (!this.key) return;
+		const key = this.key;
+		if (!key) return;
 		const node = this.nodes.find((n) => n.id === id);
 		if (!node || node.isReadOnly) return;
-		const now = Date.now();
-		const prevBody = this.bodyCache.get(id) ?? (await this.db.getNodeBody(this.key, id));
 
-		// Auto-snapshot previous state (throttled to at most once per minute per node)
-		// so the user can always rewind changes without bloating IndexedDB.
-		if (prevBody && prevBody.content !== content) {
-			const lastAt = this.lastSnapshotAt.get(id) ?? 0;
-			if (now - lastAt >= AUTO_SNAPSHOT_INTERVAL_MS) {
-				this.lastSnapshotAt.set(id, now);
-				const rev: NodeRevision = {
-					id: globalThis.crypto.randomUUID(),
-					nodeId: id,
-					title: node.title,
-					content: prevBody.content,
-					createdAt: prevBody.updatedAt || now,
-					rev: prevBody.rev,
-					reason: 'autosave',
-				};
-				await this.db.saveNodeRevision(this.key, rev);
+		const run = async () => {
+			const now = Date.now();
+			const prevBody = this.bodyCache.get(id) ?? (await this.db.getNodeBody(key, id));
+
+			// Auto-snapshot previous state (throttled to at most once per minute per node)
+			// so the user can always rewind changes without bloating IndexedDB.
+			if (prevBody && prevBody.content !== content) {
+				const lastAt = this.lastSnapshotAt.get(id) ?? 0;
+				if (now - lastAt >= AUTO_SNAPSHOT_INTERVAL_MS) {
+					this.lastSnapshotAt.set(id, now);
+					const rev: NodeRevision = {
+						id: globalThis.crypto.randomUUID(),
+						nodeId: id,
+						title: node.title,
+						content: prevBody.content,
+						createdAt: prevBody.updatedAt || now,
+						rev: prevBody.rev,
+						reason: 'autosave',
+					};
+					await this.db.saveNodeRevision(key, rev);
+				}
 			}
-		}
 
-		const nextBody: NodeBody = {
-			id,
-			content,
-			updatedAt: now,
-			rev: (prevBody?.rev ?? node.rev) + 1,
+			const nextRev = Math.max(node.rev, prevBody?.rev ?? 0) + 1;
+			const nextBody: NodeBody = {
+				id,
+				content,
+				updatedAt: now,
+				rev: nextRev,
+			};
+			if (this.key === key) {
+				this.putBodyCache(nextBody);
+				if (this.selectedNodeId === id) {
+					this.selectedBody = nextBody;
+				}
+			}
+			await this.db.saveNodeBody(key, nextBody);
 		};
-		this.putBodyCache(nextBody);
-		if (this.selectedNodeId === id) {
-			this.selectedBody = nextBody;
-		}
-		await this.db.saveNodeBody(this.key, nextBody);
+
+		await this.trackWrite(run());
 	}
 
 	async deleteNode(id: string): Promise<void> {
@@ -527,7 +553,8 @@ export class VaultStore {
 		const node = this.nodes[idx];
 		if (node.isReadOnly) return;
 
-		await this.db.deleteAttachment(attachmentId);
+		// Tombstone instead of hard-delete so SyncEngine propagates removal to remote storage.
+		await this.db.markAttachmentDeleted(attachmentId);
 		const cachedUrl = this.objectUrlCache.get(attachmentId);
 		if (cachedUrl) {
 			URL.revokeObjectURL(cachedUrl);
@@ -581,6 +608,26 @@ export class VaultStore {
 			}
 		}
 
+		return map;
+	}
+
+	/**
+	 * Loads ALL active node bodies (including protected ones) for explicit user-triggered full backup.
+	 */
+	async getAllDecryptedBodiesForBackup(): Promise<Map<string, string>> {
+		const map = new Map<string, string>();
+		if (!this.key) return map;
+		const loaded = await Promise.all(
+			this.nodes
+				.filter((n) => n.deletedAt === null)
+				.map(async (n) => {
+					const cached = this.bodyCache.get(n.id);
+					if (cached) return { id: n.id, content: cached.content };
+					const body = await this.db.getNodeBody(this.key!, n.id);
+					return { id: n.id, content: body?.content ?? '' };
+				}),
+		);
+		for (const item of loaded) map.set(item.id, item.content);
 		return map;
 	}
 

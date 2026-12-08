@@ -174,7 +174,7 @@ export class VaultDb {
 	): Promise<{ meta: AttachmentMeta; bytes: Uint8Array<ArrayBuffer> } | null> {
 		const db = await this.dbPromise;
 		const record = await db.get('attachments', id);
-		if (!record) return null;
+		if (!record || record.deleted) return null;
 		const [meta, bytes] = await Promise.all([
 			decryptJson<AttachmentMeta>(key, record.metaEnvelope),
 			decryptBytes(key, record.iv, record.ciphertext),
@@ -185,7 +185,21 @@ export class VaultDb {
 	async getAttachmentMetasByNode(key: CryptoKey, nodeId: string): Promise<AttachmentMeta[]> {
 		const db = await this.dbPromise;
 		const records = await db.getAllFromIndex('attachments', 'by-node', nodeId);
-		return Promise.all(records.map((rec) => decryptJson<AttachmentMeta>(key, rec.metaEnvelope)));
+		const active = records.filter((rec) => !rec.deleted);
+		return Promise.all(active.map((rec) => decryptJson<AttachmentMeta>(key, rec.metaEnvelope)));
+	}
+
+	async markAttachmentDeleted(id: string): Promise<void> {
+		const db = await this.dbPromise;
+		const existing = await db.get('attachments', id);
+		if (!existing) return;
+		await db.put('attachments', {
+			...existing,
+			ciphertext: new ArrayBuffer(0),
+			updatedAt: Date.now(),
+			dirty: true,
+			deleted: true,
+		});
 	}
 
 	async deleteAttachment(id: string): Promise<void> {

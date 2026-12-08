@@ -64,4 +64,24 @@ describe('VaultStore history, rewind and trash recovery', () => {
 		await store.selectNode(child.id);
 		expect(store.selectedBody?.content).toBe('Texto del hijo');
 	});
+
+	it('persists in-flight edits safely when awaiting waitForPendingWrites before lock', async () => {
+		const db = new VaultDb(`flush-${crypto.randomUUID()}`);
+		const store = new VaultStore(db);
+		await store.createVault('flush-pass-123');
+
+		const node = await store.createNode(null, 'Nota rápida', { initialContent: 'v1' });
+		await store.selectNode(node.id);
+
+		// Fire save and immediately wait + lock
+		void store.saveNodeContent(node.id, 'Última edición antes de bloquear');
+		await store.waitForPendingWrites();
+		store.lock();
+		expect(store.status).toBe('locked');
+
+		// Re-unlock and verify the edit was safely persisted
+		await store.unlock('flush-pass-123');
+		await store.selectNode(node.id);
+		expect(store.selectedBody?.content).toBe('Última edición antes de bloquear');
+	});
 });

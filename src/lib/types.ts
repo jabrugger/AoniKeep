@@ -73,6 +73,7 @@ export interface StoredAttachmentRecord {
 	ciphertext: ArrayBuffer;
 	updatedAt: number;
 	dirty: boolean;
+	deleted?: boolean;
 }
 
 export type RevisionReason = 'autosave' | 'manual' | 'restore' | 'pre-delete';
