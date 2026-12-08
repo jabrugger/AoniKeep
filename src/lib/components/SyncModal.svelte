@@ -100,9 +100,14 @@
 					bind:value={cfg.googleDriveSpace}
 					disabled={connected}
 					onchange={saveFields}>
-					<option value="appDataFolder">🔒 Oculto (appDataFolder — recomendado, no aparece en "Mi unidad")</option>
+					<option value="appDataFolder">🔒 Oculto (appDataFolder — no aparece en "Mi unidad")</option>
 					<option value="drive">📁 Carpeta visible en "Mi unidad"</option>
 				</select>
+				{#if cfg.googleDriveSpace === 'appDataFolder'}
+					<small class="space-hint">
+						En modo oculto no podés copiar la carpeta a mano desde Drive, y Google la borra si revocás el acceso de la app desde tu cuenta (tus datos locales y backups `.aonikeep` siguen intactos).
+					</small>
+				{/if}
 			</label>
 
 			<label class="field">

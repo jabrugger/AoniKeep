@@ -71,10 +71,7 @@
 
 		busy = true;
 		try {
-			const entry = await containers.createContainer(newName.trim(), newIcon);
-			const store = containers.getStore(entry.id);
-			if (!store) throw new Error('No se pudo inicializar el contenedor.');
-			await store.createVault(newPassword, {
+			await containers.createInitializedContainer(newName.trim(), newIcon, newPassword, {
 				protectedPin: newPin.trim() || undefined,
 			});
 			newPassword = '';
@@ -190,18 +187,22 @@
 				);
 			}
 
-			const entry = await containers.createContainer(suggestedName || 'Importado', importIcon);
-			const store = containers.getStore(entry.id);
-			if (!store) throw new Error('No se pudo crear el contenedor.');
-			await store.createVault(importMasterPass);
-
-			// Remove the auto-welcome note if we imported real notes so the tree stays clean
-			if (importedRoots.length > 0 && store.nodes.length === 1) {
-				await store.deleteNode(store.nodes[0].id);
-			}
-			await insertImportedTreeIntoVault(store, importedRoots, null, importedAttachments);
-			const first = store.visibleTree[0]?.node;
-			if (first) await store.selectNode(first.id);
+			await containers.createInitializedContainer(
+				suggestedName || 'Importado',
+				importIcon,
+				importMasterPass,
+				{
+					afterCreate: async (store) => {
+						// Remove the auto-welcome note if we imported real notes so the tree stays clean
+						if (importedRoots.length > 0 && store.nodes.length === 1) {
+							await store.deleteNode(store.nodes[0].id);
+						}
+						await insertImportedTreeIntoVault(store, importedRoots, null, importedAttachments);
+						const first = store.visibleTree[0]?.node;
+						if (first) await store.selectNode(first.id);
+					},
+				},
+			);
 
 			importBackupPass = '';
 			importMasterPass = '';

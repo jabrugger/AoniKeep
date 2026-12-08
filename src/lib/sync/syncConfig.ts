@@ -23,7 +23,10 @@ export function loadContainerSyncConfig(
 	try {
 		const raw = localStorage.getItem(configKey(containerId));
 		if (!raw) return defaults;
-		return { ...defaults, ...(JSON.parse(raw) as Partial<ContainerSyncConfig>) };
+		const parsed = JSON.parse(raw) as Partial<ContainerSyncConfig>;
+		// Existing configs saved before `googleDriveSpace` existed used visible My Drive folders ('drive').
+		const migratedSpace = parsed.googleDriveSpace ?? 'drive';
+		return { ...defaults, ...parsed, googleDriveSpace: migratedSpace };
 	} catch {
 		return defaults;
 	}

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { createVaultMeta, verifyAndUnlockVault } from '../crypto/vaultCrypto.js';
 import { VaultDb } from '../storage/vaultDb.js';
 import type { AttachmentMeta, NodeBody, NodeMeta } from '../types.js';
+import { loadContainerSyncConfig } from './syncConfig.js';
 import { syncVault } from './syncEngine.js';
 import type { RemoteFileMeta, SyncAdapter } from './types.js';
 
@@ -465,14 +466,74 @@ describe('syncEngine (E2EE granular sync & conflict resolution)', () => {
 		);
 
 		const s1 = await syncVault(dbA, key, remote, {});
+		// Second pass learns remote ETags for the newly pushed files
+		const s2 = await syncVault(dbA, key, remote, s1.syncedNodeRevs, {
+			prevSyncedEtags: s1.syncedFileEtags,
+		});
 		remote.getTextCalls = [];
 
-		// Second sync with zero changes must NOT call getText on nodes/e1.enc or blobs/eb1.enc!
-		await syncVault(dbA, key, remote, s1.syncedNodeRevs, { prevSyncedEtags: s1.syncedFileEtags });
+		// Third sync with zero changes must NOT call getText on nodes/e1.enc or blobs/eb1.enc!
+		await syncVault(dbA, key, remote, s2.syncedNodeRevs, { prevSyncedEtags: s2.syncedFileEtags });
 		expect(remote.getTextCalls.filter((p) => p.startsWith('nodes/') || p.startsWith('blobs/'))).toEqual([]);
 	});
 
-	it('preserves B offline edit in Conflictos when A permanently purges the same node, and purges its attachments', async () => {
+	it('does NOT miss concurrent updates to other nodes made by device B while device A pushes', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`miss-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`miss-b-${crypto.randomUUID()}`);
+		const { meta, key: keyA } = await createVaultMeta('miss-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'miss-pass');
+
+		const now = Date.now();
+		for (const id of ['n1', 'n2']) {
+			await dbA.saveNodeMeta(
+				keyA,
+				{
+					id,
+					parentId: null,
+					order: 0,
+					title: id,
+					icon: null,
+					color: null,
+					isReadOnly: false,
+					isProtected: false,
+					attachmentIds: [],
+					createdAt: now,
+					updatedAt: now,
+					deletedAt: null,
+					rev: 1,
+				},
+				true,
+			);
+			await dbA.saveNodeBody(keyA, { id, content: 'v1', updatedAt: now, rev: 1 }, true);
+		}
+
+		let sA = await syncVault(dbA, keyA, remote, {});
+		let sB = await syncVault(dbB, keyB, remote, {});
+
+		// A edits n1; while A is uploading n1, B edits and pushes n2 concurrently!
+		await dbA.saveNodeBody(keyA, { id: 'n1', content: 'A-edit', updatedAt: now + 1000, rev: 2 }, true);
+		let bPushed = false;
+		remote.onBeforePutText = async (path) => {
+			if (path === 'nodes/n1.enc' && !bPushed) {
+				bPushed = true;
+				await dbB.saveNodeBody(keyB, { id: 'n2', content: 'B-edit-must-not-be-lost', updatedAt: now + 1500, rev: 2 }, true);
+				sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
+			}
+		};
+
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+		remote.onBeforePutText = undefined;
+
+		// Next sync on A MUST pull B's update to n2!
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+		const aN2 = await dbA.getNodeBody(keyA, 'n2');
+		expect(aN2?.content).toBe('B-edit-must-not-be-lost');
+	});
+
+	it('preserves B offline edit and new attachments in Conflictos when A permanently purges the same node', async () => {
 		const remote = new InMemorySyncAdapter();
 		const dbA = new VaultDb(`pe-a-${crypto.randomUUID()}`);
 		const dbB = new VaultDb(`pe-b-${crypto.randomUUID()}`);
@@ -523,20 +584,50 @@ describe('syncEngine (E2EE granular sync & conflict resolution)', () => {
 		};
 		expect(cleanedRemoteMeta.protectedPinHash).toBeNull();
 
-		// A permanently purges x1 (including its attachment attX); B edits x1 offline
+		// A permanently purges x1 (including its attachment attX); B edits x1 offline AND adds a new attachment attNew!
 		await dbA.purgeNodePermanently('x1', true);
-		await dbB.saveNodeBody(keyB, { id: 'x1', content: 'trabajo valioso de B', updatedAt: now + 2000, rev: 2 }, true);
+		const newAttBytes = new Uint8Array(new ArrayBuffer(3));
+		newAttBytes.set([9, 9, 9]);
+		await dbB.saveAttachment(
+			keyB,
+			{ id: 'attNew', nodeId: 'x1', name: 'nuevo.png', mimeType: 'image/png', size: 3, sha256: 'n', createdAt: now + 2000 },
+			newAttBytes,
+			true,
+		);
+		const bMetaX1 = (await dbB.getAllNodeMeta(keyB)).find((n) => n.id === 'x1')!;
+		await dbB.saveNodeMeta(
+			keyB,
+			{ ...bMetaX1, attachmentIds: ['attX', 'attNew'], updatedAt: now + 2000, rev: 2 },
+			true,
+		);
+		await dbB.saveNodeBody(
+			keyB,
+			{ id: 'x1', content: 'trabajo valioso de B ![img](aonikeep://attachment/attNew)', updatedAt: now + 2000, rev: 2 },
+			true,
+		);
 
 		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
 		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
 
-		// B's attachment attX must be tombstoned (gone), x1 purged, and B's work preserved in Conflictos!
+		// Original x1 and attX are purged, AND B's conflict copy rescued attNew!
 		expect(await dbB.getAttachment(keyB, 'attX')).toBeNull();
 		const bMetas = await dbB.getAllNodeMeta(keyB);
 		expect(bMetas.some((n) => n.id === 'x1')).toBe(false);
-		const conflictCopy = bMetas.find((n) => n.title.includes('Editada tras eliminación'));
+		const conflictCopy = bMetas.find((n) => n.title.includes('Editada tras eliminación'))!;
 		expect(conflictCopy).toBeDefined();
-		const copyBody = await dbB.getNodeBody(keyB, conflictCopy!.id);
-		expect(copyBody?.content).toBe('trabajo valioso de B');
+		expect(conflictCopy.attachmentIds.length).toBeGreaterThanOrEqual(1);
+
+		const rescuedAtts = await dbB.getAttachmentMetasByNode(keyB, conflictCopy.id);
+		expect(rescuedAtts.some((a) => a.name === 'nuevo.png')).toBe(true);
+	});
+
+	it('migrates legacy saved syncConfig without googleDriveSpace to visible drive folder', () => {
+		const cid = `legacy-${crypto.randomUUID()}`;
+		localStorage.setItem(
+			`aonikeep-sync-cfg-${cid}`,
+			JSON.stringify({ provider: 'google-drive', folderName: 'AoniKeep - Personal' }),
+		);
+		const cfg = loadContainerSyncConfig(cid, 'Personal');
+		expect(cfg.googleDriveSpace).toBe('drive');
 	});
 });

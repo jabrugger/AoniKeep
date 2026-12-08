@@ -250,21 +250,53 @@ export async function syncVault(
 		loserMeta: NodeMeta,
 		loserBody: NodeBody | null,
 		suffixLabel: string,
+		rescueLocalAttachmentsFromNodeId?: string,
 	): Promise<void> => {
 		const conflictsRoot = await ensureConflictsRoot(db, key);
 		const conflictCopyId = globalThis.crypto.randomUUID();
+		const rescuedAttIds: string[] = [];
+
+		// When rescuing a locally edited node whose original was purged remotely,
+		// re-attach its active local attachments to the conflict copy BEFORE purging originalId.
+		if (rescueLocalAttachmentsFromNodeId) {
+			const allRawAtts = await db.getAllRawAttachmentRecords();
+			for (const attRec of allRawAtts) {
+				if (!attRec.deleted && attRec.nodeId === rescueLocalAttachmentsFromNodeId) {
+					const newAttId = globalThis.crypto.randomUUID();
+					const dec = await db.getAttachment(key, attRec.id);
+					if (dec) {
+						const clonedMeta = { ...dec.meta, id: newAttId, nodeId: conflictCopyId };
+						await db.saveAttachment(key, clonedMeta, dec.bytes, true);
+						rescuedAttIds.push(newAttId);
+					}
+				}
+			}
+		}
+
+		let rescuedContent = loserBody?.content ?? '';
+		if (rescueLocalAttachmentsFromNodeId && rescuedAttIds.length > 0) {
+			const oldAtts = loserMeta.attachmentIds ?? [];
+			for (let i = 0; i < Math.min(oldAtts.length, rescuedAttIds.length); i++) {
+				rescuedContent = rescuedContent.replaceAll(
+					`aonikeep://attachment/${oldAtts[i]}`,
+					`aonikeep://attachment/${rescuedAttIds[i]}`,
+				);
+			}
+		}
+
 		const conflictCopyMeta: NodeMeta = {
 			...loserMeta,
 			id: conflictCopyId,
 			parentId: conflictsRoot.id,
 			title: `${loserMeta.title || 'Sin título'} (${suffixLabel})`,
+			attachmentIds: rescuedAttIds.length > 0 ? rescuedAttIds : loserMeta.attachmentIds,
 			deletedAt: null,
 			updatedAt: summary.timestamp,
 			rev: 1,
 		};
 		const conflictCopyBody: NodeBody = {
 			id: conflictCopyId,
-			content: loserBody?.content ?? '',
+			content: rescuedContent,
 			updatedAt: summary.timestamp,
 			rev: 1,
 		};
@@ -338,7 +370,12 @@ export async function syncVault(
 					const localBodyObj = localBodyRec
 						? await decryptJson<NodeBody>(key, localBodyRec.envelope)
 						: null;
-					await createConflictCopy(localMetaObj, localBodyObj, 'Editada tras eliminación');
+					await createConflictCopy(
+						localMetaObj,
+						localBodyObj,
+						'Editada tras eliminación',
+						remoteBundle.id,
+					);
 					await db.putRawNodeMetaRecord({
 						id: remoteBundle.id,
 						envelope: remoteBundle.metaEnvelope,
@@ -553,13 +590,9 @@ export async function syncVault(
 		}
 	}
 
-	// Capture fresh remote etags for anything we just pushed so the very next sync skips 100% of unchanged files!
-	if (summary.pushedNodes > 0 || summary.pushedBlobs > 0) {
-		const refreshed = await adapter.listFiles();
-		for (const f of refreshed) {
-			if (f.etag) syncedFileEtags[f.path] = f.etag;
-		}
-	}
+	// Do NOT blindly overwrite syncedFileEtags via a trailing listFiles() call:
+	// another device could have modified a different file concurrently, and recording
+	// its new ETag without downloading it would cause us to skip that change forever.
 
 	return { summary, syncedNodeRevs, syncedFileEtags };
 }

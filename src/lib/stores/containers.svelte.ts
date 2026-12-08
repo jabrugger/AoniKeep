@@ -170,6 +170,55 @@ export class ContainersStore {
 		return entry;
 	}
 
+	/**
+	 * Atomically creates, initializes and optionally populates a container BEFORE exposing it
+	 * in `this.containers`, so WelcomeWizard never unmounts mid-operation or swallows errors.
+	 */
+	async createInitializedContainer(
+		name: string,
+		icon: string,
+		masterPassword: string,
+		options?: {
+			protectedPin?: string;
+			afterCreate?: (store: VaultStore) => Promise<void>;
+		},
+	): Promise<{ entry: ContainerEntry; store: VaultStore }> {
+		const trimmed = name.trim() || 'Nuevo contenedor';
+		const id = globalThis.crypto.randomUUID();
+		const entry: ContainerEntry = {
+			id,
+			name: trimmed,
+			icon: icon || '🌲',
+			dbName: `aonikeep-vault-${id}`,
+			createdAt: Date.now(),
+		};
+		const store = this.getOrCreateStore(entry);
+		this.initializedIds.add(id);
+		try {
+			await store.createVault(masterPassword, {
+				protectedPin: options?.protectedPin,
+			});
+			if (options?.afterCreate) {
+				await options.afterCreate(store);
+			}
+		} catch (err) {
+			store.lock();
+			const db = this.dbFactory(entry.dbName);
+			await db.clearAll();
+			await db.close();
+			this.storeMap.delete(id);
+			this.initializedIds.delete(id);
+			this.storeVersion++;
+			throw err;
+		}
+
+		this.containers = [...this.containers, entry];
+		this.openTabIds = [...this.openTabIds, id];
+		this.activeId = id;
+		this.persist();
+		return { entry, store };
+	}
+
 	async linkRemoteContainer(
 		name: string,
 		icon: string,
