@@ -624,19 +624,31 @@ export class VaultStore {
 	}
 
 	/**
-	 * Loads ALL active node bodies and attachments for explicit user-triggered full backup.
+	 * Loads active node bodies and attachments for explicit user-triggered backup.
+	 * Locked protected nodes are excluded unless `includeLockedProtected` is true.
 	 */
-	async getAllDecryptedDataForBackup(): Promise<{
+	async getAllDecryptedDataForBackup(includeLockedProtected = false): Promise<{
+		nodes: NodeMeta[];
 		bodies: Map<string, string>;
 		attachments: { meta: AttachmentMeta; bytes: Uint8Array<ArrayBuffer> }[];
+		skippedProtectedCount: number;
 	}> {
 		const bodies = new Map<string, string>();
 		const attachments: { meta: AttachmentMeta; bytes: Uint8Array<ArrayBuffer> }[] = [];
-		if (!this.key) return { bodies, attachments };
+		if (!this.key) return { nodes: [], bodies, attachments, skippedProtectedCount: 0 };
 
-		const activeNodes = this.nodes.filter((n) => n.deletedAt === null);
+		let skippedProtectedCount = 0;
+		const eligibleNodes = this.nodes.filter((n) => {
+			if (n.deletedAt !== null) return false;
+			if (!includeLockedProtected && n.isProtected && !this.unlockedProtectedIds.has(n.id)) {
+				skippedProtectedCount++;
+				return false;
+			}
+			return true;
+		});
+
 		const loadedBodies = await Promise.all(
-			activeNodes.map(async (n) => {
+			eligibleNodes.map(async (n) => {
 				const cached = this.bodyCache.get(n.id);
 				if (cached) return { id: n.id, content: cached.content };
 				const body = await this.db.getNodeBody(this.key!, n.id);
@@ -645,14 +657,14 @@ export class VaultStore {
 		);
 		for (const item of loadedBodies) bodies.set(item.id, item.content);
 
-		const activeNodeIds = new Set(activeNodes.map((n) => n.id));
+		const activeNodeIds = new Set(eligibleNodes.map((n) => n.id));
 		const rawAtts = await this.db.getAllRawAttachmentRecords();
 		for (const rec of rawAtts) {
 			if (rec.deleted || !activeNodeIds.has(rec.nodeId)) continue;
 			const dec = await this.db.getAttachment(this.key, rec.id);
 			if (dec) attachments.push(dec);
 		}
-		return { bodies, attachments };
+		return { nodes: eligibleNodes, bodies, attachments, skippedProtectedCount };
 	}
 
 	async importAttachmentBytes(
@@ -838,10 +850,23 @@ export class VaultStore {
 	async syncWithAdapter(
 		adapter: SyncAdapter,
 		prevSyncedRevs: Record<string, number>,
-	): Promise<{ summary: SyncSummary; syncedNodeRevs: Record<string, number> }> {
+		prevSyncedEtags?: Record<string, string>,
+	): Promise<{
+		summary: SyncSummary;
+		syncedNodeRevs: Record<string, number>;
+		syncedFileEtags: Record<string, string>;
+	}> {
 		if (!this.key) throw new Error('Desbloqueá este contenedor antes de sincronizar.');
-		const result = await syncVault(this.db, this.key, adapter, prevSyncedRevs);
-		if (result.summary.pulledNodes > 0 || result.summary.conflicts > 0) {
+		const result = await syncVault(this.db, this.key, adapter, prevSyncedRevs, {
+			prevSyncedEtags,
+			onNodePulled: (pulledId) => {
+				this.bodyCache.delete(pulledId);
+				if (this.selectedNodeId === pulledId) {
+					void this.loadSelectedBody(pulledId);
+				}
+			},
+		});
+		if (result.summary.pulledNodes > 0 || result.summary.conflicts > 0 || result.summary.pulledBlobs > 0) {
 			await this.reloadFromDb();
 		}
 		return result;

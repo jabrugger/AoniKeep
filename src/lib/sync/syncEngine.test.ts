@@ -8,7 +8,12 @@ import type { RemoteFileMeta, SyncAdapter } from './types.js';
 
 class InMemorySyncAdapter implements SyncAdapter {
 	readonly kind = 'memory' as const;
-	private files = new Map<string, { text?: string; bytes?: Uint8Array<ArrayBuffer>; updatedAt: number }>();
+	private files = new Map<
+		string,
+		{ text?: string; bytes?: Uint8Array<ArrayBuffer>; updatedAt: number; etag: string }
+	>();
+	private etagSeq = 0;
+	getTextCalls: string[] = [];
 	onBeforePutText?: (path: string) => Promise<void>;
 
 	isConnected(): boolean {
@@ -19,16 +24,22 @@ class InMemorySyncAdapter implements SyncAdapter {
 		return Array.from(this.files.entries()).map(([path, v]) => ({
 			path,
 			updatedAt: v.updatedAt,
+			etag: v.etag,
 		}));
 	}
 
 	async getText(path: string): Promise<string | null> {
+		this.getTextCalls.push(path);
 		return this.files.get(path)?.text ?? null;
 	}
 
 	async putText(path: string, content: string): Promise<void> {
 		if (this.onBeforePutText) await this.onBeforePutText(path);
-		this.files.set(path, { text: content, updatedAt: Date.now() });
+		this.files.set(path, {
+			text: content,
+			updatedAt: Date.now(),
+			etag: `etag-${++this.etagSeq}`,
+		});
 	}
 
 	async getBytes(path: string): Promise<Uint8Array<ArrayBuffer> | null> {
@@ -36,7 +47,11 @@ class InMemorySyncAdapter implements SyncAdapter {
 	}
 
 	async putBytes(path: string, data: Uint8Array<ArrayBuffer>): Promise<void> {
-		this.files.set(path, { bytes: data, updatedAt: Date.now() });
+		this.files.set(path, {
+			bytes: data,
+			updatedAt: Date.now(),
+			etag: `etag-${++this.etagSeq}`,
+		});
 	}
 
 	async deleteFile(path: string): Promise<void> {
@@ -411,5 +426,117 @@ describe('syncEngine (E2EE granular sync & conflict resolution)', () => {
 		// Another sync must NOT bring p1 back
 		await syncVault(dbA, keyA, remote, revsA);
 		expect(await dbA.getAllNodeMeta(keyA)).toHaveLength(0);
+	});
+
+	it('skips downloading unchanged nodes and attachments on subsequent syncs via ETags', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`etag-a-${crypto.randomUUID()}`);
+		const { meta, key } = await createVaultMeta('etag-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+
+		const now = Date.now();
+		await dbA.saveNodeMeta(
+			key,
+			{
+				id: 'e1',
+				parentId: null,
+				order: 0,
+				title: 'Sin cambios',
+				icon: null,
+				color: null,
+				isReadOnly: false,
+				isProtected: false,
+				attachmentIds: ['eb1'],
+				createdAt: now,
+				updatedAt: now,
+				deletedAt: null,
+				rev: 1,
+			},
+			true,
+		);
+		await dbA.saveNodeBody(key, { id: 'e1', content: 'hola', updatedAt: now, rev: 1 }, true);
+		const b = new Uint8Array(new ArrayBuffer(2));
+		b.set([1, 2]);
+		await dbA.saveAttachment(
+			key,
+			{ id: 'eb1', nodeId: 'e1', name: 'a.bin', mimeType: 'application/octet-stream', size: 2, sha256: 'a', createdAt: now },
+			b,
+			true,
+		);
+
+		const s1 = await syncVault(dbA, key, remote, {});
+		remote.getTextCalls = [];
+
+		// Second sync with zero changes must NOT call getText on nodes/e1.enc or blobs/eb1.enc!
+		await syncVault(dbA, key, remote, s1.syncedNodeRevs, { prevSyncedEtags: s1.syncedFileEtags });
+		expect(remote.getTextCalls.filter((p) => p.startsWith('nodes/') || p.startsWith('blobs/'))).toEqual([]);
+	});
+
+	it('preserves B offline edit in Conflictos when A permanently purges the same node, and purges its attachments', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`pe-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`pe-b-${crypto.randomUUID()}`);
+		const { meta, key: keyA } = await createVaultMeta('pe-pass', { iterations: 1000, protectedPin: '9999' });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'pe-pass');
+
+		// Simulate legacy remote vault.meta.json that still had a PIN hash
+		await remote.putText('vault.meta.json', JSON.stringify(meta));
+
+		const now = Date.now();
+		await dbA.saveNodeMeta(
+			keyA,
+			{
+				id: 'x1',
+				parentId: null,
+				order: 0,
+				title: 'Nota compartida',
+				icon: null,
+				color: null,
+				isReadOnly: false,
+				isProtected: false,
+				attachmentIds: ['attX'],
+				createdAt: now,
+				updatedAt: now,
+				deletedAt: null,
+				rev: 1,
+			},
+			true,
+		);
+		await dbA.saveNodeBody(keyA, { id: 'x1', content: 'inicial', updatedAt: now, rev: 1 }, true);
+		const attB = new Uint8Array(new ArrayBuffer(2));
+		attB.set([4, 5]);
+		await dbA.saveAttachment(
+			keyA,
+			{ id: 'attX', nodeId: 'x1', name: 'x.png', mimeType: 'image/png', size: 2, sha256: 'x', createdAt: now },
+			attB,
+			true,
+		);
+
+		let sA = await syncVault(dbA, keyA, remote, {});
+		let sB = await syncVault(dbB, keyB, remote, {});
+
+		// Legacy PIN hash on Drive must have been automatically sanitized!
+		const cleanedRemoteMeta = JSON.parse(remote.getRawText('vault.meta.json')!) as {
+			protectedPinHash: string | null;
+		};
+		expect(cleanedRemoteMeta.protectedPinHash).toBeNull();
+
+		// A permanently purges x1 (including its attachment attX); B edits x1 offline
+		await dbA.purgeNodePermanently('x1', true);
+		await dbB.saveNodeBody(keyB, { id: 'x1', content: 'trabajo valioso de B', updatedAt: now + 2000, rev: 2 }, true);
+
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
+
+		// B's attachment attX must be tombstoned (gone), x1 purged, and B's work preserved in Conflictos!
+		expect(await dbB.getAttachment(keyB, 'attX')).toBeNull();
+		const bMetas = await dbB.getAllNodeMeta(keyB);
+		expect(bMetas.some((n) => n.id === 'x1')).toBe(false);
+		const conflictCopy = bMetas.find((n) => n.title.includes('Editada tras eliminación'));
+		expect(conflictCopy).toBeDefined();
+		const copyBody = await dbB.getNodeBody(keyB, conflictCopy!.id);
+		expect(copyBody?.content).toBe('trabajo valioso de B');
 	});
 });

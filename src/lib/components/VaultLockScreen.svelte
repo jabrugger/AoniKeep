@@ -21,8 +21,12 @@
 		e.preventDefault();
 		errorMsg = null;
 
-		if (password.length < 8) {
+		if (isSetup && password.length < 8) {
 			errorMsg = 'La clave maestra debe tener al menos 8 caracteres.';
+			return;
+		}
+		if (!isSetup && password.length === 0) {
+			errorMsg = 'Ingresá tu clave maestra.';
 			return;
 		}
 

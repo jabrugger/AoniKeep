@@ -288,20 +288,31 @@ export class VaultDb {
 		const db = await this.dbPromise;
 		const [existingMeta, atts, revs] = await Promise.all([
 			db.get('node_meta', nodeId),
-			db.getAllKeysFromIndex('attachments', 'by-node', nodeId),
+			db.getAllFromIndex('attachments', 'by-node', nodeId),
 			db.getAllKeysFromIndex('node_revisions', 'by-node', nodeId),
 		]);
+		const now = Date.now();
 		const tx = db.transaction(['node_meta', 'node_body', 'attachments', 'node_revisions'], 'readwrite');
 		const ops: Promise<unknown>[] = [
 			tx.objectStore('node_body').delete(nodeId),
-			...atts.map((k) => tx.objectStore('attachments').delete(k)),
+			// Convert node's attachments into tombstones so SyncEngine removes them remotely too!
+			...atts.map((att) =>
+				tx.objectStore('attachments').put({
+					...att,
+					ciphertext: new ArrayBuffer(0),
+					iv: '',
+					updatedAt: now,
+					dirty,
+					deleted: true,
+				}),
+			),
 			...revs.map((k) => tx.objectStore('node_revisions').delete(k)),
 		];
 		if (existingMeta) {
 			ops.push(
 				tx.objectStore('node_meta').put({
 					...existingMeta,
-					updatedAt: Date.now(),
+					updatedAt: now,
 					dirty,
 					deleted: true,
 					purged: true,

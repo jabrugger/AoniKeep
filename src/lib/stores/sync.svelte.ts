@@ -141,11 +141,12 @@ class SyncManager {
 		try {
 			const cfg = this.getConfig(containerId, containerName);
 			adapter.setFolderName(cfg.folderName);
-			const result = await vault.syncWithAdapter(adapter, cfg.syncedNodeRevs);
+			const result = await vault.syncWithAdapter(adapter, cfg.syncedNodeRevs, cfg.syncedFileEtags);
 
 			this.updateConfig(containerId, containerName, {
 				lastSyncAt: result.summary.timestamp,
 				syncedNodeRevs: result.syncedNodeRevs,
+				syncedFileEtags: result.syncedFileEtags,
 			});
 
 			this.summaryByContainer = { ...this.summaryByContainer, [containerId]: result.summary };

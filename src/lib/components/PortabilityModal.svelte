@@ -30,6 +30,7 @@
 	let tab = $state<'export' | 'import'>('export');
 	let includeChildren = $state(true);
 	let backupEncrypted = $state(true);
+	let includeLockedProtected = $state(false);
 	let backupPassword = $state('');
 	let busy = $state(false);
 	let statusMsg = $state<string | null>(null);
@@ -46,15 +47,20 @@
 	async function handleExportBackup() {
 		errorMsg = null;
 		statusMsg = null;
-		if (backupEncrypted && backupPassword.trim().length < 6) {
-			errorMsg = 'Ingresá una contraseña de al menos 6 caracteres para cifrar el backup.';
+		if (backupEncrypted && backupPassword.trim().length < 8) {
+			errorMsg = 'Ingresá una contraseña de al menos 8 caracteres para cifrar el backup.';
+			return;
+		}
+		if (includeLockedProtected && !backupEncrypted) {
+			errorMsg = 'Para incluir notas protegidas bloqueadas, el backup debe estar cifrado.';
 			return;
 		}
 		busy = true;
 		try {
-			const { bodies, attachments } = await vault.getAllDecryptedDataForBackup();
+			const { nodes, bodies, attachments, skippedProtectedCount } =
+				await vault.getAllDecryptedDataForBackup(includeLockedProtected);
 			const content = await createAoniKeepBackup(
-				vault.nodes,
+				nodes,
 				bodies,
 				containerName,
 				backupEncrypted ? backupPassword : undefined,
@@ -66,7 +72,7 @@
 				content,
 				'application/json;charset=utf-8',
 			);
-			statusMsg = `Backup .aonikeep exportado (${vault.nodes.length} notas, ${attachments.length} adjuntos).`;
+			statusMsg = `Backup .aonikeep exportado (${nodes.length} notas, ${attachments.length} adjuntos${skippedProtectedCount > 0 ? `, ${skippedProtectedCount} protegida(s) omitida(s)` : ''}).`;
 			backupPassword = '';
 		} catch (err) {
 			errorMsg = err instanceof Error ? err.message : 'Error al exportar backup.';
@@ -228,6 +234,13 @@
 					<label class="checkbox-row">
 						<input type="checkbox" bind:checked={backupEncrypted} />
 						<span>Cifrar archivo con contraseña (AES-256-GCM)</span>
+					</label>
+					<label class="checkbox-row">
+						<input
+							type="checkbox"
+							bind:checked={includeLockedProtected}
+							disabled={!backupEncrypted} />
+						<span>Incluir notas protegidas bloqueadas (solo en backup cifrado)</span>
 					</label>
 					{#if backupEncrypted}
 						<input

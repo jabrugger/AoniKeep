@@ -70,12 +70,22 @@ async function ensureConflictsRoot(db: VaultDb, key: CryptoKey): Promise<NodeMet
 	return conflictRoot;
 }
 
+export interface SyncVaultOptions {
+	prevSyncedEtags?: Record<string, string>;
+	onNodePulled?: (nodeId: string) => void;
+}
+
 export async function syncVault(
 	db: VaultDb,
 	key: CryptoKey,
 	adapter: SyncAdapter,
 	prevSyncedRevs: Record<string, number>,
-): Promise<{ summary: SyncSummary; syncedNodeRevs: Record<string, number> }> {
+	options?: SyncVaultOptions,
+): Promise<{
+	summary: SyncSummary;
+	syncedNodeRevs: Record<string, number>;
+	syncedFileEtags: Record<string, string>;
+}> {
 	if (!adapter.isConnected()) {
 		throw new Error('El servicio de sincronización no está conectado.');
 	}
@@ -86,6 +96,7 @@ export async function syncVault(
 	}
 
 	const syncedNodeRevs: Record<string, number> = { ...prevSyncedRevs };
+	const syncedFileEtags: Record<string, string> = { ...(options?.prevSyncedEtags ?? {}) };
 	const summary: SyncSummary = {
 		pushedNodes: 0,
 		pulledNodes: 0,
@@ -95,7 +106,7 @@ export async function syncVault(
 		timestamp: Date.now(),
 	};
 
-	// 1. Verify or upload vault.meta.json (NEVER upload local short PIN hash to cloud!)
+	// 1. Verify or upload vault.meta.json (NEVER leave PIN hash on cloud — auto-sanitize legacy files too!)
 	const remoteVaultRaw = await adapter.getText(VAULT_META_PATH);
 	if (!remoteVaultRaw) {
 		const sanitizedMeta: VaultMeta = {
@@ -110,6 +121,14 @@ export async function syncVault(
 			throw new Error(
 				'La carpeta remota pertenece a otro contenedor (vaultId distinto). Usá una carpeta separada por contenedor.',
 			);
+		}
+		if (remoteVault.protectedPinHash || remoteVault.protectedPinSalt) {
+			const cleaned: VaultMeta = {
+				...remoteVault,
+				protectedPinSalt: null,
+				protectedPinHash: null,
+			};
+			await adapter.putText(VAULT_META_PATH, JSON.stringify(cleaned));
 		}
 	}
 
@@ -158,30 +177,29 @@ export async function syncVault(
 			metaEnvelope,
 			bodyEnvelope: metaRec.purged ? null : (bodyRec?.envelope ?? null),
 		};
-		await adapter.putText(nodePath(id), JSON.stringify(bundle));
+		const path = nodePath(id);
+		await adapter.putText(path, JSON.stringify(bundle));
+		// Invalidate old cached etag since we just wrote a new remote version
+		delete syncedFileEtags[path];
 
 		// Optimistic CAS: only clear dirty if user did NOT edit this node while upload was in flight!
 		const latestMeta = await db.getRawNodeMetaRecord(id);
-		const metaUnchanged = latestMeta && latestMeta.envelope.iv === snapshotMetaIv;
-		if (metaUnchanged) {
+		if (latestMeta && latestMeta.envelope.iv === snapshotMetaIv) {
 			await db.putRawNodeMetaRecord({ ...latestMeta, envelope: metaEnvelope, dirty: false });
 		}
 
-		let bodyUnchanged = true;
 		if (bodyRec && snapshotBodyIv) {
 			const latestBody = await db.getRawNodeBodyRecord(id);
-			bodyUnchanged = Boolean(latestBody && latestBody.envelope.iv === snapshotBodyIv);
-			if (bodyUnchanged && latestBody) {
+			if (latestBody && latestBody.envelope.iv === snapshotBodyIv) {
 				await db.putRawNodeBodyRecord({ ...latestBody, dirty: false });
 			}
 		}
 
-		// Record synced rev regardless; if user edited during upload, dirty stays true for next sync.
 		syncedNodeRevs[id] = effectiveRev;
 		summary.pushedNodes++;
 	};
 
-	const pullRemoteNode = async (bundle: RemoteNodeBundle): Promise<void> => {
+	const pullRemoteNode = async (bundle: RemoteNodeBundle, remoteEtag?: string): Promise<void> => {
 		// Guard against overwriting concurrent local edits that happened during download.
 		const latestMeta = await db.getRawNodeMetaRecord(bundle.id);
 		const latestBody = await db.getRawNodeBodyRecord(bundle.id);
@@ -200,7 +218,9 @@ export async function syncVault(
 			});
 			await db.purgeNodePermanently(bundle.id, false);
 			syncedNodeRevs[bundle.id] = bundle.rev;
+			if (remoteEtag) syncedFileEtags[nodePath(bundle.id)] = remoteEtag;
 			summary.pulledNodes++;
+			options?.onNodePulled?.(bundle.id);
 			return;
 		}
 
@@ -221,7 +241,40 @@ export async function syncVault(
 			});
 		}
 		syncedNodeRevs[bundle.id] = bundle.rev;
+		if (remoteEtag) syncedFileEtags[nodePath(bundle.id)] = remoteEtag;
 		summary.pulledNodes++;
+		options?.onNodePulled?.(bundle.id);
+	};
+
+	const createConflictCopy = async (
+		loserMeta: NodeMeta,
+		loserBody: NodeBody | null,
+		suffixLabel: string,
+	): Promise<void> => {
+		const conflictsRoot = await ensureConflictsRoot(db, key);
+		const conflictCopyId = globalThis.crypto.randomUUID();
+		const conflictCopyMeta: NodeMeta = {
+			...loserMeta,
+			id: conflictCopyId,
+			parentId: conflictsRoot.id,
+			title: `${loserMeta.title || 'Sin título'} (${suffixLabel})`,
+			deletedAt: null,
+			updatedAt: summary.timestamp,
+			rev: 1,
+		};
+		const conflictCopyBody: NodeBody = {
+			id: conflictCopyId,
+			content: loserBody?.content ?? '',
+			updatedAt: summary.timestamp,
+			rev: 1,
+		};
+
+		await Promise.all([
+			db.saveNodeMeta(key, conflictCopyMeta, true),
+			db.saveNodeBody(key, conflictCopyBody, true),
+		]);
+		await pushLocalNode(conflictsRoot.id);
+		await pushLocalNode(conflictCopyId);
 	};
 
 	// 4. Reconcile every node
@@ -230,7 +283,9 @@ export async function syncVault(
 		const localBodyRec =
 			localMetaRec && !localMetaRec.purged ? await db.getRawNodeBodyRecord(id) : undefined;
 		const hasLocal = Boolean(localMetaRec);
-		const hasRemote = remoteNodeFiles.has(id);
+		const remoteFile = remoteNodeFiles.get(id);
+		const hasRemote = Boolean(remoteFile);
+		const path = nodePath(id);
 
 		if (hasLocal && !hasRemote) {
 			await pushLocalNode(id);
@@ -238,38 +293,73 @@ export async function syncVault(
 		}
 
 		if (!hasLocal && hasRemote) {
-			const raw = await adapter.getText(nodePath(id));
+			const raw = await adapter.getText(path);
 			if (raw) {
 				const bundle = JSON.parse(raw) as RemoteNodeBundle;
-				await pullRemoteNode(bundle);
+				await pullRemoteNode(bundle, remoteFile?.etag);
 			}
 			continue;
 		}
 
-		if (hasLocal && hasRemote && localMetaRec) {
+		if (hasLocal && hasRemote && localMetaRec && remoteFile) {
 			const localDirty = Boolean(localMetaRec.dirty || localBodyRec?.dirty);
-			const raw = await adapter.getText(nodePath(id));
+			const lastSyncedRev = syncedNodeRevs[id] ?? 0;
+
+			// Fast ETag delta skip: unchanged locally AND unchanged remotely -> 0 downloads!
+			if (!localDirty && lastSyncedRev > 0 && remoteFile.etag && syncedFileEtags[path] === remoteFile.etag) {
+				continue;
+			}
+
+			const snapshotMetaIv = localMetaRec.envelope.iv;
+			const snapshotBodyIv = localBodyRec?.envelope.iv ?? null;
+
+			const raw = await adapter.getText(path);
 			if (!raw) {
 				await pushLocalNode(id);
 				continue;
 			}
 			const remoteBundle = JSON.parse(raw) as RemoteNodeBundle;
-			const lastSyncedRev = syncedNodeRevs[id] ?? 0;
 			const remoteChanged = remoteBundle.rev !== lastSyncedRev;
 
-			// Permanent purge wins cleanly without conflict copies
+			// Permanent purge handling
 			if (localMetaRec.purged) {
 				if (localDirty || !remoteBundle.purged) {
 					await pushLocalNode(id, Math.max(remoteBundle.rev, lastSyncedRev) + 1);
+				} else if (remoteFile.etag) {
+					syncedFileEtags[path] = remoteFile.etag;
 				}
 				continue;
 			}
 			if (remoteBundle.purged) {
-				await pullRemoteNode(remoteBundle);
+				if (localDirty) {
+					// Device A purged permanently while Device B edited offline -> save B's work in Conflictos, then honor purge!
+					summary.conflicts++;
+					const localMetaObj = await decryptJson<NodeMeta>(key, localMetaRec.envelope);
+					const localBodyObj = localBodyRec
+						? await decryptJson<NodeBody>(key, localBodyRec.envelope)
+						: null;
+					await createConflictCopy(localMetaObj, localBodyObj, 'Editada tras eliminación');
+					await db.putRawNodeMetaRecord({
+						id: remoteBundle.id,
+						envelope: remoteBundle.metaEnvelope,
+						updatedAt: remoteBundle.updatedAt,
+						dirty: false,
+						deleted: true,
+						purged: true,
+					});
+					await db.purgeNodePermanently(remoteBundle.id, false);
+					syncedNodeRevs[remoteBundle.id] = remoteBundle.rev;
+					if (remoteFile.etag) syncedFileEtags[path] = remoteFile.etag;
+					summary.pulledNodes++;
+					options?.onNodePulled?.(remoteBundle.id);
+				} else {
+					await pullRemoteNode(remoteBundle, remoteFile.etag);
+				}
 				continue;
 			}
 
 			if (!localDirty && !remoteChanged) {
+				if (remoteFile.etag) syncedFileEtags[path] = remoteFile.etag;
 				continue;
 			}
 			if (localDirty && !remoteChanged) {
@@ -277,7 +367,7 @@ export async function syncVault(
 				continue;
 			}
 			if (!localDirty && remoteChanged) {
-				await pullRemoteNode(remoteBundle);
+				await pullRemoteNode(remoteBundle, remoteFile.etag);
 				continue;
 			}
 
@@ -285,8 +375,6 @@ export async function syncVault(
 			summary.conflicts++;
 			const localUpdatedAt = Math.max(localMetaRec.updatedAt, localBodyRec?.updatedAt ?? 0);
 			const localWins = localUpdatedAt >= remoteBundle.updatedAt;
-
-			const conflictsRoot = await ensureConflictsRoot(db, key);
 			const conflictDate = new Date(summary.timestamp).toLocaleString();
 
 			const loserMeta = localWins
@@ -300,66 +388,63 @@ export async function syncVault(
 					? await decryptJson<NodeBody>(key, localBodyRec.envelope)
 					: null;
 
-			const conflictCopyId = globalThis.crypto.randomUUID();
-			const conflictCopyMeta: NodeMeta = {
-				...loserMeta,
-				id: conflictCopyId,
-				parentId: conflictsRoot.id,
-				title: `${loserMeta.title || 'Sin título'} (Conflicto ${conflictDate})`,
-				deletedAt: null,
-				updatedAt: summary.timestamp,
-				rev: 1,
-			};
-			const conflictCopyBody: NodeBody = {
-				id: conflictCopyId,
-				content: loserBody?.content ?? '',
-				updatedAt: summary.timestamp,
-				rev: 1,
-			};
-
-			await Promise.all([
-				db.saveNodeMeta(key, conflictCopyMeta, true),
-				db.saveNodeBody(key, conflictCopyBody, true),
-			]);
-
-			await pushLocalNode(conflictsRoot.id);
-			await pushLocalNode(conflictCopyId);
+			await createConflictCopy(loserMeta, loserBody, `Conflicto ${conflictDate}`);
 
 			if (localWins) {
 				const nextRev = Math.max(remoteBundle.rev, lastSyncedRev) + 1;
 				await pushLocalNode(id, nextRev);
 			} else {
-				// Force-pull winning remote version (clear dirty on winning overwrite after saving loser copy)
-				await db.putRawNodeMetaRecord({
-					id: remoteBundle.id,
-					envelope: remoteBundle.metaEnvelope,
-					updatedAt: remoteBundle.updatedAt,
-					dirty: false,
-					deleted: remoteBundle.deleted,
-					purged: false,
-				});
-				if (remoteBundle.bodyEnvelope) {
-					await db.putRawNodeBodyRecord({
+				// CAS check: did the user type NEW edits while we were resolving this conflict?
+				const latestMeta = await db.getRawNodeMetaRecord(id);
+				const latestBody = await db.getRawNodeBodyRecord(id);
+				const userEditedDuringConflict =
+					(latestMeta && latestMeta.envelope.iv !== snapshotMetaIv) ||
+					(snapshotBodyIv && latestBody && latestBody.envelope.iv !== snapshotBodyIv);
+
+				if (userEditedDuringConflict) {
+					// Preserve user's brand-new edit by keeping it local & dirty; save remote copy under Conflictos too!
+					const remoteMetaObj = await decryptJson<NodeMeta>(key, remoteBundle.metaEnvelope);
+					const remoteBodyObj = remoteBundle.bodyEnvelope
+						? await decryptJson<NodeBody>(key, remoteBundle.bodyEnvelope)
+						: null;
+					await createConflictCopy(remoteMetaObj, remoteBodyObj, `Remoto ${conflictDate}`);
+					syncedNodeRevs[remoteBundle.id] = remoteBundle.rev;
+				} else {
+					await db.putRawNodeMetaRecord({
 						id: remoteBundle.id,
-						envelope: remoteBundle.bodyEnvelope,
+						envelope: remoteBundle.metaEnvelope,
 						updatedAt: remoteBundle.updatedAt,
 						dirty: false,
+						deleted: remoteBundle.deleted,
+						purged: false,
 					});
+					if (remoteBundle.bodyEnvelope) {
+						await db.putRawNodeBodyRecord({
+							id: remoteBundle.id,
+							envelope: remoteBundle.bodyEnvelope,
+							updatedAt: remoteBundle.updatedAt,
+							dirty: false,
+						});
+					}
+					syncedNodeRevs[remoteBundle.id] = remoteBundle.rev;
+					if (remoteFile.etag) syncedFileEtags[path] = remoteFile.etag;
+					summary.pulledNodes++;
+					options?.onNodePulled?.(remoteBundle.id);
 				}
-				syncedNodeRevs[remoteBundle.id] = remoteBundle.rev;
-				summary.pulledNodes++;
 			}
 		}
 	}
 
-	// 5. Reconcile encrypted attachment blobs using remote tombstones (so deletions propagate to all devices)
+	// 5. Reconcile encrypted attachment blobs with ETag delta skip + remote tombstones
 	const localBlobs = await db.getAllRawAttachmentRecords();
 	const localBlobMap = new Map(localBlobs.map((b) => [b.id, b]));
 	const allBlobIds = new Set<string>([...localBlobMap.keys(), ...remoteBlobFiles.keys()]);
 
 	for (const blobId of allBlobIds) {
 		const localRec = localBlobMap.get(blobId);
-		const hasRemote = remoteBlobFiles.has(blobId);
+		const remoteFile = remoteBlobFiles.get(blobId);
+		const hasRemote = Boolean(remoteFile);
+		const path = blobPath(blobId);
 
 		// Push local tombstone so other devices also delete this attachment instead of re-uploading it!
 		if (localRec?.deleted) {
@@ -374,9 +459,12 @@ export async function syncVault(
 					iv: '',
 					ct: '',
 				};
-				await adapter.putText(blobPath(localRec.id), JSON.stringify(tombstone));
+				await adapter.putText(path, JSON.stringify(tombstone));
+				delete syncedFileEtags[path];
 				await db.putRawAttachmentRecord({ ...localRec, dirty: false });
 				summary.pushedBlobs++;
+			} else if (remoteFile?.etag) {
+				syncedFileEtags[path] = remoteFile.etag;
 			}
 			continue;
 		}
@@ -393,20 +481,25 @@ export async function syncVault(
 				iv: localRec.iv,
 				ct: bytesToBase64(new Uint8Array(localRec.ciphertext)),
 			};
-			await adapter.putText(blobPath(localRec.id), JSON.stringify(bundle));
+			await adapter.putText(path, JSON.stringify(bundle));
+			delete syncedFileEtags[path];
 			await db.putRawAttachmentRecord({ ...localRec, dirty: false });
 			summary.pushedBlobs++;
 			continue;
 		}
 
-		// Remote blob exists -> inspect (check for remote deletion tombstone or missing local blob)
-		if (hasRemote) {
-			const raw = await adapter.getText(blobPath(blobId));
+		// Remote blob exists
+		if (hasRemote && remoteFile) {
+			// Fast ETag skip: already have this exact blob locally and clean -> 0 downloads!
+			if (localRec && !localRec.dirty && remoteFile.etag && syncedFileEtags[path] === remoteFile.etag) {
+				continue;
+			}
+
+			const raw = await adapter.getText(path);
 			if (!raw) continue;
 			const bundle = JSON.parse(raw) as RemoteAttachmentBundle;
 
 			if (bundle.deleted) {
-				// Remote tombstone wins: mark deleted locally so this device never resurrects it!
 				if (!localRec || !localRec.deleted) {
 					await db.putRawAttachmentRecord({
 						id: bundle.id,
@@ -420,6 +513,7 @@ export async function syncVault(
 					});
 					summary.pulledBlobs++;
 				}
+				if (remoteFile.etag) syncedFileEtags[path] = remoteFile.etag;
 				continue;
 			}
 
@@ -436,6 +530,7 @@ export async function syncVault(
 					deleted: false,
 				};
 				await db.putRawAttachmentRecord(rec);
+				if (remoteFile.etag) syncedFileEtags[path] = remoteFile.etag;
 				summary.pulledBlobs++;
 			} else if (localRec.dirty) {
 				const pushBundle: RemoteAttachmentBundle = {
@@ -448,12 +543,23 @@ export async function syncVault(
 					iv: localRec.iv,
 					ct: bytesToBase64(new Uint8Array(localRec.ciphertext)),
 				};
-				await adapter.putText(blobPath(localRec.id), JSON.stringify(pushBundle));
+				await adapter.putText(path, JSON.stringify(pushBundle));
+				delete syncedFileEtags[path];
 				await db.putRawAttachmentRecord({ ...localRec, dirty: false });
 				summary.pushedBlobs++;
+			} else if (remoteFile.etag) {
+				syncedFileEtags[path] = remoteFile.etag;
 			}
 		}
 	}
 
-	return { summary, syncedNodeRevs };
+	// Capture fresh remote etags for anything we just pushed so the very next sync skips 100% of unchanged files!
+	if (summary.pushedNodes > 0 || summary.pushedBlobs > 0) {
+		const refreshed = await adapter.listFiles();
+		for (const f of refreshed) {
+			if (f.etag) syncedFileEtags[f.path] = f.etag;
+		}
+	}
+
+	return { summary, syncedNodeRevs, syncedFileEtags };
 }

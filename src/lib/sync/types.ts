@@ -66,4 +66,5 @@ export interface ContainerSyncConfig {
 	intervalMinutes: number;
 	lastSyncAt: number | null;
 	syncedNodeRevs: Record<string, number>;
+	syncedFileEtags?: Record<string, string>;
 }
