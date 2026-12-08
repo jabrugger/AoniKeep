@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { verifyAndUnlockVault } from '../crypto/vaultCrypto.js';
 	import { containers, type ContainerEntry } from '../stores/containers.svelte.js';
+	import { syncManager } from '../stores/sync.svelte.js';
 
 	interface Props {
 		onclose: () => void;
@@ -10,9 +12,23 @@
 
 	const ICONS = ['🌲', '💼', '🏠', '📚', '💻', '💰', '🔐', '🧪', '🎯', '📁'];
 
+	let mode = $state<'create' | 'link'>('create');
+
+	// Create local container state
 	let newName = $state('');
 	let newIcon = $state('💼');
 	let nameInput = $state<HTMLInputElement>();
+
+	// Link existing container from Google Drive state
+	let linkName = $state('');
+	let linkIcon = $state('☁️');
+	let linkFolder = $state('');
+	let linkClientId = $state('');
+	let linkManualToken = $state('');
+	let showManualToken = $state(false);
+	let linkPassword = $state('');
+	let linking = $state(false);
+	let linkError = $state<string | null>(null);
 
 	onMount(() => {
 		nameInput?.focus();
@@ -24,6 +40,51 @@
 		await containers.createContainer(newName.trim(), newIcon);
 		newName = '';
 		onclose();
+	}
+
+	async function handleLinkFromDrive(e: SubmitEvent) {
+		e.preventDefault();
+		linkError = null;
+		if (!linkFolder.trim() || !linkPassword) {
+			linkError = 'Completá el nombre de la carpeta en Drive y la clave maestra del contenedor.';
+			return;
+		}
+		linking = true;
+		try {
+			const { vaultMeta, accessToken } = await syncManager.fetchRemoteVaultMetaFromGoogleDrive({
+				folderName: linkFolder.trim(),
+				googleClientId: linkClientId.trim(),
+				manualToken: linkManualToken.trim() || undefined,
+			});
+
+			// Verify master password before creating the local container
+			await verifyAndUnlockVault(vaultMeta, linkPassword);
+
+			const tabName = linkName.trim() || linkFolder.trim().replace(/^AoniKeep\s*-\s*/i, '');
+			const { entry, store } = await containers.linkRemoteContainer(
+				tabName,
+				linkIcon,
+				vaultMeta,
+				linkPassword,
+			);
+
+			syncManager.updateConfig(entry.id, entry.name, {
+				provider: 'google-drive',
+				googleClientId: linkClientId.trim(),
+				folderName: linkFolder.trim(),
+				autoSync: true,
+			});
+			syncManager.setManualToken(entry.id, entry.name, accessToken);
+			await syncManager.syncNow(entry.id, entry.name, store);
+
+			linkPassword = '';
+			linkManualToken = '';
+			onclose();
+		} catch (err) {
+			linkError = err instanceof Error ? err.message : 'No se pudo vincular el contenedor.';
+		} finally {
+			linking = false;
+		}
 	}
 
 	async function handleOpen(entry: ContainerEntry) {
@@ -66,33 +127,108 @@
 			if (e.key === 'Escape') onclose();
 		}}>
 		<header class="modal-header">
-			<strong>Contenedores independientes</strong>
+			<div>
+				<strong>Contenedores independientes</strong>
+				<div class="mode-tabs">
+					<button
+						type="button"
+						class="mode-btn"
+						class:active={mode === 'create'}
+						onclick={() => (mode = 'create')}>
+						+ Nuevo contenedor
+					</button>
+					<button
+						type="button"
+						class="mode-btn"
+						class:active={mode === 'link'}
+						onclick={() => (mode = 'link')}>
+						☁️ Vincular desde Google Drive
+					</button>
+				</div>
+			</div>
 			<button type="button" class="close-btn" aria-label="Cerrar" onclick={onclose}>×</button>
 		</header>
 
-		<form class="create-box" onsubmit={handleCreate}>
-			<div class="section-label">Crear nuevo contenedor (bóveda y clave independientes)</div>
-			<div class="icon-row">
-				{#each ICONS as icon}
+		{#if mode === 'create'}
+			<form class="create-box" onsubmit={handleCreate}>
+				<div class="section-label">Crear nuevo contenedor (bóveda y clave independientes)</div>
+				<div class="icon-row">
+					{#each ICONS as icon}
+						<button
+							type="button"
+							class="icon-opt"
+							class:chosen={newIcon === icon}
+							onclick={() => (newIcon = icon)}>
+							{icon}
+						</button>
+					{/each}
+				</div>
+				<div class="input-row">
+					<input
+						bind:this={nameInput}
+						type="text"
+						bind:value={newName}
+						placeholder="Ej: Trabajo, Personal, Finanzas…"
+						required />
+					<button type="submit" class="primary-btn">Crear</button>
+				</div>
+			</form>
+		{:else}
+			<form class="create-box" onsubmit={handleLinkFromDrive}>
+				<div class="section-label">
+					Abrir un contenedor existente sincronizado en Google Drive (con la misma clave maestra)
+				</div>
+				<div class="field-grid">
+					<input
+						type="text"
+						bind:value={linkFolder}
+						placeholder="Carpeta en Drive (ej: AoniKeep - Personal)"
+						required
+						disabled={linking} />
+					<input
+						type="text"
+						bind:value={linkName}
+						placeholder="Nombre de la pestaña (opcional)"
+						disabled={linking} />
+					<input
+						type="text"
+						bind:value={linkClientId}
+						placeholder="Google OAuth Client ID"
+						disabled={linking} />
+					<input
+						type="password"
+						bind:value={linkPassword}
+						placeholder="Clave maestra del contenedor"
+						required
+						disabled={linking} />
+				</div>
+
+				{#if showManualToken}
+					<input
+						type="password"
+						class="full-input"
+						bind:value={linkManualToken}
+						placeholder="O pegar OAuth Bearer Token manual…"
+						disabled={linking} />
+				{/if}
+
+				{#if linkError}
+					<p class="error" role="alert">{linkError}</p>
+				{/if}
+
+				<div class="link-actions">
+					<button type="submit" class="primary-btn" disabled={linking}>
+						{linking ? 'Vinculando y descargando…' : '☁️ Vincular y abrir'}
+					</button>
 					<button
 						type="button"
-						class="icon-opt"
-						class:chosen={newIcon === icon}
-						onclick={() => (newIcon = icon)}>
-						{icon}
+						class="sec-btn"
+						onclick={() => (showManualToken = !showManualToken)}>
+						{showManualToken ? 'Ocultar token' : 'Token manual'}
 					</button>
-				{/each}
-			</div>
-			<div class="input-row">
-				<input
-					bind:this={nameInput}
-					type="text"
-					bind:value={newName}
-					placeholder="Ej: Trabajo, Personal, Finanzas…"
-					required />
-				<button type="submit" class="primary-btn">Crear</button>
-			</div>
-		</form>
+				</div>
+			</form>
+		{/if}
 
 		<div class="list-box">
 			<div class="section-label">Tus contenedores ({containers.containers.length})</div>
@@ -138,8 +274,8 @@
 
 	.modal-card {
 		width: 100%;
-		max-width: 480px;
-		max-height: 82vh;
+		max-width: 520px;
+		max-height: 85vh;
 		display: flex;
 		flex-direction: column;
 		background: var(--bg-sidebar);
@@ -151,10 +287,32 @@
 
 	.modal-header {
 		display: flex;
-		align-items: center;
+		align-items: flex-start;
 		justify-content: space-between;
 		padding: 12px 16px;
 		border-bottom: 1px solid var(--border-subtle);
+	}
+
+	.mode-tabs {
+		display: flex;
+		gap: 6px;
+		margin-top: 8px;
+	}
+
+	.mode-btn {
+		padding: 4px 10px;
+		border-radius: 7px;
+		border: 1px solid var(--border-subtle);
+		background: var(--bg-surface);
+		color: var(--fg-secondary);
+		font-size: 0.78rem;
+		cursor: pointer;
+	}
+
+	.mode-btn.active {
+		border-color: var(--accent);
+		color: var(--accent);
+		background: var(--bg-selected);
 	}
 
 	.close-btn {
@@ -198,19 +356,28 @@
 		background: var(--bg-selected);
 	}
 
-	.input-row {
+	.input-row,
+	.link-actions {
 		display: flex;
 		gap: 8px;
 	}
 
-	.input-row input {
+	.field-grid {
+		display: flex;
+		flex-direction: column;
+		gap: 7px;
+	}
+
+	.input-row input,
+	.field-grid input,
+	.full-input {
 		flex: 1;
 		padding: 8px 10px;
 		border-radius: 8px;
 		border: 1px solid var(--border-strong);
 		background: var(--bg-app);
 		color: var(--fg-primary);
-		font-size: 0.9rem;
+		font-size: 0.88rem;
 	}
 
 	.primary-btn {
@@ -220,7 +387,32 @@
 		background: var(--accent-strong);
 		color: #fff;
 		font-weight: 600;
+		font-size: 0.86rem;
 		cursor: pointer;
+	}
+
+	.primary-btn:disabled {
+		opacity: 0.55;
+		cursor: wait;
+	}
+
+	.sec-btn {
+		padding: 8px 10px;
+		border-radius: 8px;
+		border: 1px solid var(--border-subtle);
+		background: var(--bg-surface);
+		color: var(--fg-secondary);
+		font-size: 0.8rem;
+		cursor: pointer;
+	}
+
+	.error {
+		margin: 0;
+		padding: 7px 10px;
+		border-radius: 8px;
+		background: color-mix(in srgb, var(--danger) 14%, transparent);
+		color: var(--danger);
+		font-size: 0.8rem;
 	}
 
 	.list-box {

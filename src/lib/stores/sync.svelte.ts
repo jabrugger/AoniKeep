@@ -1,6 +1,7 @@
 import { GoogleDriveAdapter, requestGoogleDriveToken } from '../sync/googleDriveAdapter.js';
 import { loadContainerSyncConfig, saveContainerSyncConfig } from '../sync/syncConfig.js';
 import type { ContainerSyncConfig, SyncStatus, SyncSummary } from '../sync/types.js';
+import type { VaultMeta } from '../types.js';
 import type { VaultStore } from './vault.svelte.js';
 
 class SyncManager {
@@ -91,6 +92,32 @@ class SyncManager {
 		adapter?.setAccessToken(null);
 		this.connectedByContainer = { ...this.connectedByContainer, [containerId]: false };
 		this.statusByContainer = { ...this.statusByContainer, [containerId]: 'idle' };
+	}
+
+	/**
+	 * Fetches `vault.meta.json` from an existing Google Drive folder so a second device
+	 * can link and decrypt an existing container using the same master password.
+	 */
+	async fetchRemoteVaultMetaFromGoogleDrive(options: {
+		folderName: string;
+		googleClientId?: string;
+		manualToken?: string;
+	}): Promise<{ vaultMeta: VaultMeta; accessToken: string }> {
+		const accessToken = options.manualToken?.trim()
+			? options.manualToken.trim()
+			: await requestGoogleDriveToken(options.googleClientId ?? '');
+		const adapter = new GoogleDriveAdapter(options.folderName, accessToken);
+		const raw = await adapter.getText('vault.meta.json');
+		if (!raw) {
+			throw new Error(
+				`No se encontró vault.meta.json en la carpeta "${options.folderName}" de Google Drive.`,
+			);
+		}
+		const vaultMeta = JSON.parse(raw) as VaultMeta;
+		if (vaultMeta.version !== 1 || !vaultMeta.vaultId || !vaultMeta.salt || !vaultMeta.verifier) {
+			throw new Error('El archivo vault.meta.json remoto no es válido.');
+		}
+		return { vaultMeta, accessToken };
 	}
 
 	async syncNow(

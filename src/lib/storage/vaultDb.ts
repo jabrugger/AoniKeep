@@ -82,7 +82,8 @@ export class VaultDb {
 
 	async putVaultMeta(meta: VaultMeta): Promise<void> {
 		const db = await this.dbPromise;
-		await db.put('vault_meta', meta, VAULT_META_KEY);
+		const plain = JSON.parse(JSON.stringify(meta)) as VaultMeta;
+		await db.put('vault_meta', plain, VAULT_META_KEY);
 	}
 
 	/**

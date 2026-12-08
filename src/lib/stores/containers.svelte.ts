@@ -1,4 +1,5 @@
 import { VaultDb } from '../storage/vaultDb.js';
+import type { VaultMeta } from '../types.js';
 import { VaultStore } from './vault.svelte.js';
 
 export interface ContainerEntry {
@@ -155,6 +156,33 @@ export class ContainersStore {
 		this.persist();
 		await this.ensureInitialized(id);
 		return entry;
+	}
+
+	async linkRemoteContainer(
+		name: string,
+		icon: string,
+		remoteVaultMeta: VaultMeta,
+		masterPassword: string,
+	): Promise<{ entry: ContainerEntry; store: VaultStore }> {
+		const trimmed = name.trim() || 'Contenedor sincronizado';
+		const id = globalThis.crypto.randomUUID();
+		const entry: ContainerEntry = {
+			id,
+			name: trimmed,
+			icon: icon || '☁️',
+			dbName: `aonikeep-vault-${id}`,
+			createdAt: Date.now(),
+		};
+		const store = this.getOrCreateStore(entry);
+		this.initializedIds.add(id);
+		await store.importRemoteVaultMeta(remoteVaultMeta);
+		await store.unlock(masterPassword);
+
+		this.containers = [...this.containers, entry];
+		this.openTabIds = [...this.openTabIds, id];
+		this.activeId = id;
+		this.persist();
+		return { entry, store };
 	}
 
 	renameContainer(id: string, name: string, icon?: string): void {

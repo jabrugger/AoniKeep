@@ -91,6 +91,12 @@ export class VaultStore {
 		this.status = 'locked';
 	}
 
+	async importRemoteVaultMeta(meta: VaultMeta): Promise<void> {
+		await this.db.putVaultMeta(meta);
+		this.vaultMeta = meta;
+		this.status = 'locked';
+	}
+
 	async createVault(
 		password: string,
 		options?: { protectedPin?: string; autoLockMinutes?: number },

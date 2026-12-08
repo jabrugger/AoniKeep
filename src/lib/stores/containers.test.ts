@@ -51,4 +51,34 @@ describe('ContainersStore (multi-vault tabs)', () => {
 		await manager.activeVault!.unlock('clave-trabajo-999');
 		expect(manager.activeVault!.nodes.some((n) => n.title === 'Proyecto Q4')).toBe(true);
 	});
+
+	it('links an existing remote container on a second device using its vault.meta.json and master password', async () => {
+		const prefixA = `devA-${crypto.randomUUID()}-`;
+		const prefixB = `devB-${crypto.randomUUID()}-`;
+		const devA = new ContainersStore((dbName) => new VaultDb(prefixA + dbName));
+		await devA.init();
+		await devA.activeVault!.createVault('clave-compartida-2026');
+		const remoteMeta = devA.activeVault!.vaultMeta!;
+
+		localStorage.clear();
+		const devB = new ContainersStore((dbName) => new VaultDb(prefixB + dbName));
+		await devB.init();
+
+		// Wrong password rejects and does NOT add a broken tab
+		await expect(
+			devB.linkRemoteContainer('Trabajo Sync', '☁️', remoteMeta, 'clave-erronea'),
+		).rejects.toThrow();
+		expect(devB.containers).toHaveLength(1);
+
+		// Correct password links, unlocks and shares the same vaultId
+		const { entry, store } = await devB.linkRemoteContainer(
+			'Trabajo Sync',
+			'☁️',
+			remoteMeta,
+			'clave-compartida-2026',
+		);
+		expect(entry.name).toBe('Trabajo Sync');
+		expect(store.status).toBe('unlocked');
+		expect(store.vaultMeta?.vaultId).toBe(remoteMeta.vaultId);
+	});
 });
