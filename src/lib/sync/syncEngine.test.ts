@@ -1,0 +1,186 @@
+import 'fake-indexeddb/auto';
+import { describe, expect, it } from 'vitest';
+import { createVaultMeta, verifyAndUnlockVault } from '../crypto/vaultCrypto.js';
+import { VaultDb } from '../storage/vaultDb.js';
+import type { AttachmentMeta, NodeBody, NodeMeta } from '../types.js';
+import { syncVault } from './syncEngine.js';
+import type { RemoteFileMeta, SyncAdapter } from './types.js';
+
+class InMemorySyncAdapter implements SyncAdapter {
+	readonly kind = 'memory' as const;
+	private files = new Map<string, { text?: string; bytes?: Uint8Array<ArrayBuffer>; updatedAt: number }>();
+
+	isConnected(): boolean {
+		return true;
+	}
+
+	async listFiles(): Promise<RemoteFileMeta[]> {
+		return Array.from(this.files.entries()).map(([path, v]) => ({
+			path,
+			updatedAt: v.updatedAt,
+		}));
+	}
+
+	async getText(path: string): Promise<string | null> {
+		return this.files.get(path)?.text ?? null;
+	}
+
+	async putText(path: string, content: string): Promise<void> {
+		this.files.set(path, { text: content, updatedAt: Date.now() });
+	}
+
+	async getBytes(path: string): Promise<Uint8Array<ArrayBuffer> | null> {
+		return this.files.get(path)?.bytes ?? null;
+	}
+
+	async putBytes(path: string, data: Uint8Array<ArrayBuffer>): Promise<void> {
+		this.files.set(path, { bytes: data, updatedAt: Date.now() });
+	}
+
+	async deleteFile(path: string): Promise<void> {
+		this.files.delete(path);
+	}
+
+	getRawText(path: string): string | undefined {
+		return this.files.get(path)?.text;
+	}
+}
+
+describe('syncEngine (E2EE granular sync & conflict resolution)', () => {
+	it('syncs encrypted nodes and attachments between two devices with zero plaintext on remote', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`sync-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`sync-b-${crypto.randomUUID()}`);
+
+		const { meta, key: keyA } = await createVaultMeta('sync-master-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'sync-master-pass');
+
+		const now = Date.now();
+		const nodeMeta: NodeMeta = {
+			id: 'n1',
+			parentId: null,
+			order: 0,
+			title: 'Plan Secreto',
+			icon: '🌲',
+			color: null,
+			isReadOnly: false,
+			isProtected: false,
+			attachmentIds: ['att1'],
+			createdAt: now,
+			updatedAt: now,
+			deletedAt: null,
+			rev: 1,
+		};
+		const nodeBody: NodeBody = {
+			id: 'n1',
+			content: 'Contenido confidencial que Drive nunca debe leer',
+			updatedAt: now,
+			rev: 1,
+		};
+		await dbA.saveNodeMeta(keyA, nodeMeta, true);
+		await dbA.saveNodeBody(keyA, nodeBody, true);
+
+		const attBytes = new Uint8Array(new ArrayBuffer(3));
+		attBytes.set([10, 20, 30]);
+		const attMeta: AttachmentMeta = {
+			id: 'att1',
+			nodeId: 'n1',
+			name: 'foto.png',
+			mimeType: 'image/png',
+			size: 3,
+			sha256: 'abc',
+			createdAt: now,
+		};
+		await dbA.saveAttachment(keyA, attMeta, attBytes, true);
+
+		// Device A pushes
+		const resA = await syncVault(dbA, keyA, remote, {});
+		expect(resA.summary.pushedNodes).toBe(1);
+		expect(resA.summary.pushedBlobs).toBe(1);
+
+		// Verify remote has ZERO plaintext
+		const rawRemoteNode = remote.getRawText('nodes/n1.enc')!;
+		expect(rawRemoteNode).not.toContain('Plan Secreto');
+		expect(rawRemoteNode).not.toContain('confidencial');
+
+		// Device B pulls
+		const resB = await syncVault(dbB, keyB, remote, {});
+		expect(resB.summary.pulledNodes).toBe(1);
+		expect(resB.summary.pulledBlobs).toBe(1);
+
+		const bMetas = await dbB.getAllNodeMeta(keyB);
+		expect(bMetas[0].title).toBe('Plan Secreto');
+		const bBody = await dbB.getNodeBody(keyB, 'n1');
+		expect(bBody?.content).toBe('Contenido confidencial que Drive nunca debe leer');
+		const bAtt = await dbB.getAttachment(keyB, 'att1');
+		expect(Array.from(bAtt!.bytes)).toEqual([10, 20, 30]);
+	});
+
+	it('resolves offline concurrent edits without data loss by creating a Conflictos branch', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`conf-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`conf-b-${crypto.randomUUID()}`);
+
+		const { meta, key: keyA } = await createVaultMeta('conf-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'conf-pass');
+
+		const baseTime = 1_700_000_000_000;
+		const baseMeta: NodeMeta = {
+			id: 'shared',
+			parentId: null,
+			order: 0,
+			title: 'Nota compartida',
+			icon: null,
+			color: null,
+			isReadOnly: false,
+			isProtected: false,
+			attachmentIds: [],
+			createdAt: baseTime,
+			updatedAt: baseTime,
+			deletedAt: null,
+			rev: 1,
+		};
+		await dbA.saveNodeMeta(keyA, baseMeta, true);
+		await dbA.saveNodeBody(keyA, { id: 'shared', content: 'v1', updatedAt: baseTime, rev: 1 }, true);
+
+		// Initial sync A -> B
+		let revsA = (await syncVault(dbA, keyA, remote, {})).syncedNodeRevs;
+		let revsB = (await syncVault(dbB, keyB, remote, {})).syncedNodeRevs;
+
+		// Offline edit on A (older)
+		await dbA.saveNodeBody(
+			keyA,
+			{ id: 'shared', content: 'Edición offline de A', updatedAt: baseTime + 1000, rev: 2 },
+			true,
+		);
+		// Offline edit on B (newer)
+		await dbB.saveNodeBody(
+			keyB,
+			{ id: 'shared', content: 'Edición offline de B', updatedAt: baseTime + 5000, rev: 2 },
+			true,
+		);
+
+		// A pushes first
+		revsA = (await syncVault(dbA, keyA, remote, revsA)).syncedNodeRevs;
+
+		// B syncs -> detects conflict! B is newer, so B wins on 'shared' and A's copy goes to 'Conflictos'
+		const syncB = await syncVault(dbB, keyB, remote, revsB);
+		expect(syncB.summary.conflicts).toBe(1);
+
+		const bBody = await dbB.getNodeBody(keyB, 'shared');
+		expect(bBody?.content).toBe('Edición offline de B');
+
+		const bMetas = await dbB.getAllNodeMeta(keyB);
+		const conflictsRoot = bMetas.find((n) => n.title === 'Conflictos');
+		expect(conflictsRoot).toBeDefined();
+
+		const conflictCopy = bMetas.find((n) => n.parentId === conflictsRoot!.id);
+		expect(conflictCopy).toBeDefined();
+		const conflictBody = await dbB.getNodeBody(keyB, conflictCopy!.id);
+		expect(conflictBody?.content).toBe('Edición offline de A');
+	});
+});

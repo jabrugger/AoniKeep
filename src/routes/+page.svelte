@@ -10,11 +10,13 @@
 	import NodeLinkModal from '../lib/components/NodeLinkModal.svelte';
 	import NodePropertiesBar from '../lib/components/NodePropertiesBar.svelte';
 	import ProtectedGate from '../lib/components/ProtectedGate.svelte';
+	import SyncModal from '../lib/components/SyncModal.svelte';
 	import TreeSidebar from '../lib/components/TreeSidebar.svelte';
 	import VaultLockScreen from '../lib/components/VaultLockScreen.svelte';
 	import WysiwygEditor from '../lib/components/WysiwygEditor.svelte';
 	import type { GlobalSearchHit } from '../lib/search/globalSearch.js';
 	import { containers } from '../lib/stores/containers.svelte.js';
+	import { syncManager } from '../lib/stores/sync.svelte.js';
 	import { theme } from '../lib/stores/theme.svelte.js';
 	import type { VaultStore } from '../lib/stores/vault.svelte.js';
 	import { getBreadcrumb } from '../lib/tree/treeUtils.js';
@@ -25,6 +27,7 @@
 	let containerManagerOpen = $state(false);
 	let nodeHistoryOpen = $state(false);
 	let containerHistoryOpen = $state(false);
+	let syncModalOpen = $state(false);
 	let saveTimer: ReturnType<typeof setTimeout> | null = null;
 	let pendingSave: { store: VaultStore; id: string; content: string } | null = null;
 	let draftTitle = $state('');
@@ -64,6 +67,17 @@
 			navigator.serviceWorker.register('/sw.js').catch(() => {});
 		}
 
+		const cleanupNet = syncManager.initNetworkListeners(() => {
+			const c = containers.activeContainer;
+			const v = containers.activeVault;
+			if (c && v && v.status === 'unlocked' && syncManager.isConnected(c.id)) {
+				const cfg = syncManager.getConfig(c.id, c.name);
+				if (cfg.autoSync) {
+					void syncManager.syncNow(c.id, c.name, v).catch(() => {});
+				}
+			}
+		});
+
 		const onActivity = () => containers.touchActiveActivity();
 		const onGlobalKeyDown = (e: KeyboardEvent) => {
 			const mod = e.ctrlKey || e.metaKey;
@@ -85,6 +99,7 @@
 			window.removeEventListener('pointerdown', onActivity);
 			window.removeEventListener('keydown', onActivity);
 			window.removeEventListener('keydown', onGlobalKeyDown);
+			cleanupNet();
 			flushPendingSave();
 		};
 	});
@@ -250,6 +265,24 @@
 							<button
 								type="button"
 								class="top-btn"
+								title="Sincronización en la nube (Google Drive)"
+								onclick={() => {
+									flushPendingSave();
+									syncModalOpen = true;
+								}}>
+								{#if activeContainer && syncManager.getStatus(activeContainer.id) === 'syncing'}
+									🔄 Sync…
+								{:else if !syncManager.online}
+									☁️ Offline
+								{:else if activeContainer && syncManager.isConnected(activeContainer.id)}
+									☁️ Sync ✓
+								{:else}
+									☁️ Sync
+								{/if}
+							</button>
+							<button
+								type="button"
+								class="top-btn"
 								title="Historial y papelera de este contenedor"
 								onclick={() => {
 									flushPendingSave();
@@ -359,6 +392,14 @@
 					containerName={activeContainer?.name ?? 'AoniKeep'}
 					onopenrestored={(nodeId) => void openInternalNode(nodeId)}
 					onclose={() => (containerHistoryOpen = false)} />
+			{/if}
+
+			{#if syncModalOpen && activeContainer}
+				<SyncModal
+					containerId={activeContainer.id}
+					containerName={activeContainer.name}
+					vault={activeVault}
+					onclose={() => (syncModalOpen = false)} />
 			{/if}
 		{/if}
 	</div>

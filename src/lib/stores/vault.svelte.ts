@@ -5,6 +5,8 @@ import {
 	verifyPin,
 } from '../crypto/vaultCrypto.js';
 import { VaultDb } from '../storage/vaultDb.js';
+import { syncVault } from '../sync/syncEngine.js';
+import type { SyncAdapter, SyncSummary } from '../sync/types.js';
 import {
 	canMoveNode,
 	computeMoveUpdates,
@@ -730,6 +732,32 @@ export class VaultStore {
 		if (!this.key) return;
 		await this.db.purgeNodePermanently(id);
 		this.deletedNodes = this.deletedNodes.filter((n) => n.id !== id);
+	}
+
+	async syncWithAdapter(
+		adapter: SyncAdapter,
+		prevSyncedRevs: Record<string, number>,
+	): Promise<{ summary: SyncSummary; syncedNodeRevs: Record<string, number> }> {
+		if (!this.key) throw new Error('Desbloqueá este contenedor antes de sincronizar.');
+		const result = await syncVault(this.db, this.key, adapter, prevSyncedRevs);
+		if (result.summary.pulledNodes > 0 || result.summary.conflicts > 0) {
+			await this.reloadFromDb();
+		}
+		return result;
+	}
+
+	private async reloadFromDb(): Promise<void> {
+		if (!this.key) return;
+		const allMetas = await this.db.getAllNodeMeta(this.key);
+		this.nodes = allMetas.filter((n) => n.deletedAt === null);
+		this.deletedNodes = allMetas
+			.filter((n) => n.deletedAt !== null)
+			.sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0));
+		this.bodyCache.clear();
+		if (this.selectedNodeId) {
+			const stillActive = this.nodes.some((n) => n.id === this.selectedNodeId);
+			await this.selectNode(stillActive ? this.selectedNodeId : (this.visibleTree[0]?.node.id ?? null));
+		}
 	}
 }
 

@@ -193,6 +193,42 @@ export class VaultDb {
 		await db.delete('attachments', id);
 	}
 
+	/** Raw encrypted record accessors used by SyncEngine (zero plaintext touched during push/pull). */
+	async getAllRawNodeMetaRecords(): Promise<StoredNodeMetaRecord[]> {
+		const db = await this.dbPromise;
+		return db.getAll('node_meta');
+	}
+
+	async getRawNodeBodyRecord(id: string): Promise<StoredNodeBodyRecord | undefined> {
+		const db = await this.dbPromise;
+		return db.get('node_body', id);
+	}
+
+	async putRawNodeMetaRecord(record: StoredNodeMetaRecord): Promise<void> {
+		const db = await this.dbPromise;
+		await db.put('node_meta', record);
+	}
+
+	async putRawNodeBodyRecord(record: StoredNodeBodyRecord): Promise<void> {
+		const db = await this.dbPromise;
+		await db.put('node_body', record);
+	}
+
+	async getAllRawAttachmentRecords(): Promise<StoredAttachmentRecord[]> {
+		const db = await this.dbPromise;
+		return db.getAll('attachments');
+	}
+
+	async getRawAttachmentRecord(id: string): Promise<StoredAttachmentRecord | undefined> {
+		const db = await this.dbPromise;
+		return db.get('attachments', id);
+	}
+
+	async putRawAttachmentRecord(record: StoredAttachmentRecord): Promise<void> {
+		const db = await this.dbPromise;
+		await db.put('attachments', record);
+	}
+
 	async saveNodeRevision(key: CryptoKey, revision: NodeRevision): Promise<void> {
 		const envelope = await encryptJson(key, revision);
 		const record: StoredNodeRevisionRecord = {
