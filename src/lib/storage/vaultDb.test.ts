@@ -83,5 +83,11 @@ describe('VaultDb', () => {
 		const loaded = await db.getAttachment(key, 'att-1');
 		expect(loaded?.meta).toEqual(attMeta);
 		expect(Array.from(loaded!.bytes)).toEqual([137, 80, 78, 71]);
+
+		const metas = await db.getAttachmentMetasByNode(key, 'node-1');
+		expect(metas).toEqual([attMeta]);
+
+		await db.deleteAttachment('att-1');
+		expect(await db.getAttachment(key, 'att-1')).toBeNull();
 	});
 });

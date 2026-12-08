@@ -1,5 +1,6 @@
 import {
 	createVaultMeta,
+	sha256Hex,
 	verifyAndUnlockVault,
 	verifyPin,
 } from '../crypto/vaultCrypto.js';
@@ -12,7 +13,7 @@ import {
 	getSubtreeIds,
 	type FlatTreeItem,
 } from '../tree/treeUtils.js';
-import type { NodeBody, NodeMeta, SortMode, VaultMeta } from '../types.js';
+import type { AttachmentMeta, NodeBody, NodeMeta, SortMode, VaultMeta } from '../types.js';
 
 export type VaultStatus = 'loading' | 'uninitialized' | 'locked' | 'unlocked';
 
@@ -24,6 +25,7 @@ export class VaultStore {
 	nodes = $state<NodeMeta[]>([]);
 	selectedNodeId = $state<string | null>(null);
 	selectedBody = $state<NodeBody | null>(null);
+	selectedAttachments = $state<AttachmentMeta[]>([]);
 	loadingBody = $state(false);
 	expandedIds = $state<Set<string>>(new Set());
 	sortMode = $state<SortMode>('manual');
@@ -33,6 +35,7 @@ export class VaultStore {
 	private db: VaultDb;
 	private key: CryptoKey | null = null;
 	private bodyCache = new Map<string, NodeBody>();
+	private objectUrlCache = new Map<string, string>();
 	private autoLockTimer: ReturnType<typeof setTimeout> | null = null;
 
 	visibleTree = $derived<FlatTreeItem[]>(
@@ -123,13 +126,22 @@ export class VaultStore {
 
 	lock(): void {
 		this.clearAutoLock();
+		this.revokeAllObjectUrls();
 		this.key = null;
 		this.nodes = [];
 		this.selectedNodeId = null;
 		this.selectedBody = null;
+		this.selectedAttachments = [];
 		this.bodyCache.clear();
 		this.unlockedProtectedIds = new Set();
 		this.status = this.vaultMeta ? 'locked' : 'uninitialized';
+	}
+
+	private revokeAllObjectUrls(): void {
+		for (const url of this.objectUrlCache.values()) {
+			URL.revokeObjectURL(url);
+		}
+		this.objectUrlCache.clear();
 	}
 
 	touchActivity(): void {
@@ -172,19 +184,30 @@ export class VaultStore {
 		this.selectedNodeId = id;
 		if (!id || !this.key) {
 			this.selectedBody = null;
+			this.selectedAttachments = [];
 			return;
 		}
 		const node = this.nodes.find((n) => n.id === id);
 		if (!node) {
 			this.selectedBody = null;
+			this.selectedAttachments = [];
 			return;
 		}
-		// Never decrypt or expose body of a locked protected node until explicitly unlocked.
+		// Never decrypt or expose body/attachments of a locked protected node until explicitly unlocked.
 		if (node.isProtected && !this.unlockedProtectedIds.has(id)) {
 			this.selectedBody = null;
+			this.selectedAttachments = [];
 			return;
 		}
-		await this.loadSelectedBody(id);
+		await Promise.all([this.loadSelectedBody(id), this.loadSelectedAttachments(id)]);
+	}
+
+	private async loadSelectedAttachments(id: string): Promise<void> {
+		if (!this.key) return;
+		const metas = await this.db.getAttachmentMetasByNode(this.key, id);
+		if (this.selectedNodeId === id) {
+			this.selectedAttachments = metas.sort((a, b) => a.createdAt - b.createdAt);
+		}
 	}
 
 	private async loadSelectedBody(id: string): Promise<void> {
@@ -366,7 +389,7 @@ export class VaultStore {
 		next.add(id);
 		this.unlockedProtectedIds = next;
 		if (this.selectedNodeId === id) {
-			await this.loadSelectedBody(id);
+			await Promise.all([this.loadSelectedBody(id), this.loadSelectedAttachments(id)]);
 		}
 		return true;
 	}
@@ -378,6 +401,95 @@ export class VaultStore {
 		this.bodyCache.delete(id);
 		if (this.selectedNodeId === id) {
 			this.selectedBody = null;
+			this.selectedAttachments = [];
+		}
+	}
+
+	async addAttachment(nodeId: string, file: File): Promise<AttachmentMeta> {
+		if (!this.key) throw new Error('Bóveda bloqueada');
+		const idx = this.nodes.findIndex((n) => n.id === nodeId);
+		if (idx === -1) throw new Error('Nodo no encontrado');
+		const node = this.nodes[idx];
+		if (node.isReadOnly) throw new Error('El nodo es de solo lectura');
+
+		const rawBuffer = await file.arrayBuffer();
+		const copyBuf = new ArrayBuffer(rawBuffer.byteLength);
+		const bytes = new Uint8Array(copyBuf);
+		bytes.set(new Uint8Array(rawBuffer));
+		const hash = await sha256Hex(copyBuf);
+
+		const attMeta: AttachmentMeta = {
+			id: globalThis.crypto.randomUUID(),
+			nodeId,
+			name: file.name || 'adjunto',
+			mimeType: file.type || 'application/octet-stream',
+			size: bytes.byteLength,
+			sha256: hash,
+			createdAt: Date.now(),
+		};
+
+		await this.db.saveAttachment(this.key, attMeta, bytes);
+
+		// Warm Object URL cache immediately so embedded images appear with zero extra decrypt.
+		const blob = new Blob([bytes], { type: attMeta.mimeType });
+		this.objectUrlCache.set(attMeta.id, URL.createObjectURL(blob));
+
+		const updatedNode: NodeMeta = {
+			...node,
+			attachmentIds: [...node.attachmentIds, attMeta.id],
+			updatedAt: Date.now(),
+			rev: node.rev + 1,
+		};
+		await this.db.saveNodeMeta(this.key, updatedNode);
+		const copy = [...this.nodes];
+		copy[idx] = updatedNode;
+		this.nodes = copy;
+
+		if (this.selectedNodeId === nodeId) {
+			this.selectedAttachments = [...this.selectedAttachments, attMeta];
+		}
+		return attMeta;
+	}
+
+	async getAttachmentObjectUrl(attachmentId: string): Promise<string | null> {
+		const cached = this.objectUrlCache.get(attachmentId);
+		if (cached) return cached;
+		if (!this.key) return null;
+		const loaded = await this.db.getAttachment(this.key, attachmentId);
+		if (!loaded) return null;
+		const blob = new Blob([loaded.bytes], { type: loaded.meta.mimeType });
+		const url = URL.createObjectURL(blob);
+		this.objectUrlCache.set(attachmentId, url);
+		return url;
+	}
+
+	async removeAttachment(nodeId: string, attachmentId: string): Promise<void> {
+		if (!this.key) return;
+		const idx = this.nodes.findIndex((n) => n.id === nodeId);
+		if (idx === -1) return;
+		const node = this.nodes[idx];
+		if (node.isReadOnly) return;
+
+		await this.db.deleteAttachment(attachmentId);
+		const cachedUrl = this.objectUrlCache.get(attachmentId);
+		if (cachedUrl) {
+			URL.revokeObjectURL(cachedUrl);
+			this.objectUrlCache.delete(attachmentId);
+		}
+
+		const updatedNode: NodeMeta = {
+			...node,
+			attachmentIds: node.attachmentIds.filter((id) => id !== attachmentId),
+			updatedAt: Date.now(),
+			rev: node.rev + 1,
+		};
+		await this.db.saveNodeMeta(this.key, updatedNode);
+		const copy = [...this.nodes];
+		copy[idx] = updatedNode;
+		this.nodes = copy;
+
+		if (this.selectedNodeId === nodeId) {
+			this.selectedAttachments = this.selectedAttachments.filter((a) => a.id !== attachmentId);
 		}
 	}
 }

@@ -170,6 +170,17 @@ export class VaultDb {
 		return { meta, bytes };
 	}
 
+	async getAttachmentMetasByNode(key: CryptoKey, nodeId: string): Promise<AttachmentMeta[]> {
+		const db = await this.dbPromise;
+		const records = await db.getAllFromIndex('attachments', 'by-node', nodeId);
+		return Promise.all(records.map((rec) => decryptJson<AttachmentMeta>(key, rec.metaEnvelope)));
+	}
+
+	async deleteAttachment(id: string): Promise<void> {
+		const db = await this.dbPromise;
+		await db.delete('attachments', id);
+	}
+
 	async clearAll(): Promise<void> {
 		const db = await this.dbPromise;
 		const tx = db.transaction(['vault_meta', 'node_meta', 'node_body', 'attachments'], 'readwrite');

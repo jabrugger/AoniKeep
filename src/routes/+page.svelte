@@ -1,25 +1,40 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import '../app.css';
+	import AttachmentsStrip from '../lib/components/AttachmentsStrip.svelte';
+	import NodeLinkModal from '../lib/components/NodeLinkModal.svelte';
 	import NodePropertiesBar from '../lib/components/NodePropertiesBar.svelte';
 	import ProtectedGate from '../lib/components/ProtectedGate.svelte';
 	import TreeSidebar from '../lib/components/TreeSidebar.svelte';
 	import VaultLockScreen from '../lib/components/VaultLockScreen.svelte';
+	import WysiwygEditor from '../lib/components/WysiwygEditor.svelte';
 	import { theme } from '../lib/stores/theme.svelte.js';
 	import { vault } from '../lib/stores/vault.svelte.js';
+	import { getBreadcrumb } from '../lib/tree/treeUtils.js';
+	import type { AttachmentMeta, NodeMeta } from '../lib/types.js';
 
 	let mobileSidebarOpen = $state(false);
 	let saveTimer: ReturnType<typeof setTimeout> | null = null;
-	let draftContent = $state('');
+	let pendingSave: { id: string; content: string } | null = null;
 	let draftTitle = $state('');
+
+	let nodeLinkResolver = $state<((node: NodeMeta | null) => void) | null>(null);
 
 	$effect(() => {
 		draftTitle = vault.selectedNode?.title ?? '';
 	});
 
-	$effect(() => {
-		draftContent = vault.selectedBody?.content ?? '';
-	});
+	function flushPendingSave() {
+		if (saveTimer) {
+			clearTimeout(saveTimer);
+			saveTimer = null;
+		}
+		if (pendingSave) {
+			const { id, content } = pendingSave;
+			pendingSave = null;
+			void vault.saveNodeContent(id, content);
+		}
+	}
 
 	onMount(() => {
 		theme.init();
@@ -35,7 +50,7 @@
 		return () => {
 			window.removeEventListener('pointerdown', onActivity);
 			window.removeEventListener('keydown', onActivity);
-			if (saveTimer) clearTimeout(saveTimer);
+			flushPendingSave();
 		};
 	});
 
@@ -46,14 +61,57 @@
 		void vault.updateNodeMeta(id, { title: value });
 	}
 
-	function onContentInput(value: string) {
-		draftContent = value;
+	function onEditorChange(content: string) {
 		const id = vault.selectedNodeId;
 		if (!id) return;
+		if (pendingSave && pendingSave.id !== id) {
+			flushPendingSave();
+		}
+		pendingSave = { id, content };
 		if (saveTimer) clearTimeout(saveTimer);
 		saveTimer = setTimeout(() => {
-			void vault.saveNodeContent(id, value);
+			flushPendingSave();
 		}, 180);
+	}
+
+	async function openInternalNode(targetNodeId: string) {
+		flushPendingSave();
+		const trail = getBreadcrumb(vault.nodes, targetNodeId);
+		for (let i = 0; i < trail.length - 1; i++) {
+			vault.expandNode(trail[i].id);
+		}
+		await vault.selectNode(targetNodeId);
+	}
+
+	function requestNodeLink(): Promise<NodeMeta | null> {
+		return new Promise((resolve) => {
+			nodeLinkResolver = resolve;
+		});
+	}
+
+	function finishNodeLink(node: NodeMeta | null) {
+		const resolve = nodeLinkResolver;
+		nodeLinkResolver = null;
+		resolve?.(node);
+	}
+
+	async function handleUploadFile(file: File): Promise<AttachmentMeta | null> {
+		const id = vault.selectedNodeId;
+		if (!id) return null;
+		return vault.addAttachment(id, file);
+	}
+
+	async function handleOpenAttachment(att: AttachmentMeta) {
+		const url = await vault.getAttachmentObjectUrl(att.id);
+		if (url) window.open(url, '_blank', 'noopener,noreferrer');
+	}
+
+	async function handleRemoveAttachment(att: AttachmentMeta) {
+		const id = vault.selectedNodeId;
+		if (!id) return;
+		if (window.confirm(`¿Eliminar el adjunto "${att.name}"?`)) {
+			await vault.removeAttachment(id, att.id);
+		}
 	}
 
 	function themeIcon() {
@@ -78,7 +136,11 @@
 		{/if}
 
 		<div class="sidebar-wrap" class:open={mobileSidebarOpen}>
-			<TreeSidebar onselect={() => (mobileSidebarOpen = false)} />
+			<TreeSidebar
+				onselect={() => {
+					flushPendingSave();
+					mobileSidebarOpen = false;
+				}} />
 		</div>
 
 		<section class="main-pane">
@@ -99,7 +161,7 @@
 						<button
 							type="button"
 							class="crumb-btn"
-							onclick={() => void vault.selectNode(crumb.id)}>
+							onclick={() => void openInternalNode(crumb.id)}>
 							{crumb.title || 'Sin título'}
 						</button>
 					{/each}
@@ -117,7 +179,10 @@
 						type="button"
 						class="top-btn"
 						title="Bloquear bóveda ahora"
-						onclick={() => vault.lock()}>
+						onclick={() => {
+							flushPendingSave();
+							vault.lock();
+						}}>
 						🔒 Bloquear
 					</button>
 				</div>
@@ -133,6 +198,12 @@
 				{#if vault.isSelectedProtectedLocked}
 					<ProtectedGate nodeId={vault.selectedNode.id} title={vault.selectedNode.title} />
 				{:else}
+					<AttachmentsStrip
+						attachments={vault.selectedAttachments}
+						readOnly={vault.selectedNode.isReadOnly}
+						onopen={handleOpenAttachment}
+						onremove={handleRemoveAttachment} />
+
 					<div class="editor-shell">
 						<input
 							class="title-input"
@@ -145,18 +216,29 @@
 						{#if vault.loadingBody}
 							<p class="loading-note">Descifrando nota…</p>
 						{:else}
-							<textarea
-								class="phase1-editor"
-								value={draftContent}
-								readonly={vault.selectedNode.isReadOnly}
-								placeholder="Escribí acá… (en Fase 2 reemplazamos esta área por el editor WYSIWYG basado en Aonimark)"
-								oninput={(e) => onContentInput(e.currentTarget.value)}></textarea>
+							<WysiwygEditor
+								nodeId={vault.selectedNode.id}
+								value={vault.selectedBody?.content ?? ''}
+								readOnly={vault.selectedNode.isReadOnly}
+								onchange={onEditorChange}
+								onopennode={(targetId) => void openInternalNode(targetId)}
+								onrequestnodelink={requestNodeLink}
+								onuploadfile={handleUploadFile}
+								onresolveattachment={(attId) => vault.getAttachmentObjectUrl(attId)} />
 						{/if}
 					</div>
 				{/if}
 			{/if}
 		</section>
 	</div>
+
+	{#if nodeLinkResolver}
+		<NodeLinkModal
+			nodes={vault.nodes}
+			currentNodeId={vault.selectedNodeId}
+			onpick={(node) => finishNodeLink(node)}
+			oncancel={() => finishNodeLink(null)} />
+	{/if}
 {/if}
 
 <style>
@@ -275,40 +357,28 @@
 		min-height: 0;
 		display: flex;
 		flex-direction: column;
-		max-width: 860px;
+		max-width: 900px;
 		width: 100%;
 		margin: 0 auto;
-		padding: 20px 24px;
+		padding: 16px 24px 0;
 	}
 
 	.title-input {
 		width: 100%;
 		border: none;
 		background: transparent;
-		font-size: 1.65rem;
+		font-size: 1.6rem;
 		font-weight: 700;
 		color: var(--fg-primary);
-		padding: 4px 0 12px;
+		padding: 4px 0 10px;
 		border-bottom: 1px solid var(--border-subtle);
-		margin-bottom: 14px;
+		margin-bottom: 4px;
 		outline: none;
 	}
 
 	.loading-note {
 		color: var(--fg-muted);
 		font-size: 0.9rem;
-	}
-
-	.phase1-editor {
-		flex: 1;
-		width: 100%;
-		border: none;
-		resize: none;
-		background: transparent;
-		color: var(--fg-primary);
-		font-size: 0.98rem;
-		line-height: 1.65;
-		outline: none;
 	}
 
 	@media (max-width: 768px) {
@@ -337,7 +407,7 @@
 			padding: 0;
 		}
 		.editor-shell {
-			padding: 14px 16px;
+			padding: 12px 14px 0;
 		}
 	}
 </style>
