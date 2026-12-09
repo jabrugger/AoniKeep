@@ -776,4 +776,44 @@ describe('syncEngine (E2EE granular sync & conflict resolution)', () => {
 		// Remote newer version must NOT have been silently overwritten with A's older version!
 		expect((await dbA.getNodeBody(keyA, 'ec1'))?.content).toBe('version-nueva-en-Drive');
 	});
+
+	it('rejects remote bundles with forged purged/rev/id metadata (authenticated integrity check)', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`tamper-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`tamper-b-${crypto.randomUUID()}`);
+		const { meta, key: keyA } = await createVaultMeta('tamper-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'tamper-pass');
+
+		const now = Date.now();
+		await dbA.saveNodeMeta(
+			keyA,
+			{
+				id: 't1',
+				parentId: null,
+				order: 0,
+				title: 'Importante',
+				icon: null,
+				color: null,
+				isReadOnly: false,
+				isProtected: false,
+				attachmentIds: [],
+				createdAt: now,
+				updatedAt: now,
+				deletedAt: null,
+				rev: 1,
+			},
+			true,
+		);
+		await dbA.saveNodeBody(keyA, { id: 't1', content: 'secreto', updatedAt: now, rev: 1 }, true);
+		await syncVault(dbA, keyA, remote, {});
+
+		// Attacker with Drive access flips `purged: true` on the outer JSON without having the AES key
+		const forged = JSON.parse(remote.getRawText('nodes/t1.enc')!) as Record<string, unknown>;
+		forged.purged = true;
+		await remote.putText('nodes/t1.enc', JSON.stringify(forged));
+
+		await expect(syncVault(dbB, keyB, remote, {})).rejects.toThrow(/Integridad remota comprometida/);
+	});
 });

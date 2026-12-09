@@ -57,7 +57,11 @@ describe('vaultCrypto', () => {
 		});
 		expect(meta.protectedPinSalt).toBeTruthy();
 		expect(meta.protectedPinHash).toBeTruthy();
-		expect(await verifyPin('4829', meta.protectedPinSalt!, meta.protectedPinHash!)).toBe(true);
-		expect(await verifyPin('0000', meta.protectedPinSalt!, meta.protectedPinHash!)).toBe(false);
+		expect(
+			await verifyPin('4829', meta.protectedPinSalt!, meta.protectedPinHash!, meta.protectedPinIterations),
+		).toBe(true);
+		expect(
+			await verifyPin('0000', meta.protectedPinSalt!, meta.protectedPinHash!, meta.protectedPinIterations),
+		).toBe(false);
 	});
 });

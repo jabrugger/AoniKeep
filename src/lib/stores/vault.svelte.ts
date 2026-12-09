@@ -50,6 +50,8 @@ export class VaultStore {
 	private objectUrlCache = new Map<string, string>();
 	private lastSnapshotAt = new Map<string, number>();
 	private inFlightWrites = new Set<Promise<unknown>>();
+	private pinFailedAttempts = 0;
+	private pinLockedUntil = 0;
 	private autoLockTimer: ReturnType<typeof setTimeout> | null = null;
 
 	visibleTree = $derived<FlatTreeItem[]>(
@@ -470,9 +472,20 @@ export class VaultStore {
 
 	async unlockProtectedNode(id: string, secret: string): Promise<boolean> {
 		if (!this.vaultMeta) return false;
+		const now = Date.now();
+		if (now < this.pinLockedUntil) {
+			const secs = Math.ceil((this.pinLockedUntil - now) / 1000);
+			throw new Error(`Demasiados intentos fallidos. Esperá ${secs}s antes de reintentar.`);
+		}
+
 		let ok = false;
 		if (this.vaultMeta.protectedPinSalt && this.vaultMeta.protectedPinHash) {
-			ok = await verifyPin(secret, this.vaultMeta.protectedPinSalt, this.vaultMeta.protectedPinHash);
+			ok = await verifyPin(
+				secret,
+				this.vaultMeta.protectedPinSalt,
+				this.vaultMeta.protectedPinHash,
+				this.vaultMeta.protectedPinIterations,
+			);
 		}
 		if (!ok) {
 			try {
@@ -482,8 +495,18 @@ export class VaultStore {
 				ok = false;
 			}
 		}
-		if (!ok) return false;
+		if (!ok) {
+			this.pinFailedAttempts++;
+			if (this.pinFailedAttempts >= 3) {
+				const delays = [2_000, 5_000, 15_000, 30_000];
+				const delay = delays[Math.min(this.pinFailedAttempts - 3, delays.length - 1)];
+				this.pinLockedUntil = Date.now() + delay;
+			}
+			return false;
+		}
 
+		this.pinFailedAttempts = 0;
+		this.pinLockedUntil = 0;
 		const next = new Set(this.unlockedProtectedIds);
 		next.add(id);
 		this.unlockedProtectedIds = next;

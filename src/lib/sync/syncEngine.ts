@@ -29,6 +29,30 @@ function parseIdFromPath(path: string, prefix: string, suffix: string): string |
 	return path.slice(prefix.length, path.length - suffix.length) || null;
 }
 
+/**
+ * Verifies that plaintext routing/sync fields (`id`, `rev`, `purged`) on a remote bundle
+ * match the authenticated AES-256-GCM encrypted `NodeMeta` inside `metaEnvelope`.
+ * Prevents a compromised Drive folder from forging permanent purges, rollbacks or node swaps.
+ */
+async function parseAndVerifyRemoteBundle(
+	key: CryptoKey,
+	expectedNodeId: string,
+	rawJson: string,
+): Promise<RemoteNodeBundle> {
+	const bundle = JSON.parse(rawJson) as RemoteNodeBundle;
+	const meta = await decryptJson<NodeMeta>(key, bundle.metaEnvelope);
+	if (meta.id !== expectedNodeId || bundle.id !== expectedNodeId) {
+		throw new Error(`Integridad remota comprometida: id manipulado en nodo ${expectedNodeId}.`);
+	}
+	if (meta.rev !== bundle.rev) {
+		throw new Error(`Integridad remota comprometida: rev manipulado en nodo ${expectedNodeId}.`);
+	}
+	if (Boolean(meta.purged) !== Boolean(bundle.purged)) {
+		throw new Error(`Integridad remota comprometida: bandera purged manipulada en nodo ${expectedNodeId}.`);
+	}
+	return bundle;
+}
+
 async function ensureConflictsRoot(db: VaultDb, key: CryptoKey): Promise<NodeMeta> {
 	const allMetas = await db.getAllNodeMeta(key);
 	const existing = allMetas.find(
@@ -180,8 +204,10 @@ export async function syncVault(
 		const minNextRev = (syncedNodeRevs[id] ?? 0) + 1;
 		const effectiveRev = forceRev ?? Math.max(metaObj.rev, bodyObj?.rev ?? 0, minNextRev);
 		let metaEnvelope = metaRec.envelope;
-		if (effectiveRev !== metaObj.rev) {
+		const wantPurged = Boolean(metaRec.purged);
+		if (effectiveRev !== metaObj.rev || Boolean(metaObj.purged) !== wantPurged) {
 			metaObj.rev = effectiveRev;
+			metaObj.purged = wantPurged;
 			metaEnvelope = await encryptJson(key, metaObj);
 		}
 
@@ -364,7 +390,7 @@ export async function syncVault(
 			// File actually existed remotely despite missing from listFiles() -> fetch and reconcile below!
 			const freshRaw = await adapter.getText(path);
 			if (!freshRaw) continue;
-			const remoteBundle = JSON.parse(freshRaw) as RemoteNodeBundle;
+			const remoteBundle = await parseAndVerifyRemoteBundle(key, id, freshRaw);
 			const localDirty = Boolean(localMetaRec!.dirty || localBodyRec?.dirty);
 			if (!localDirty) {
 				await pullRemoteNode(remoteBundle);
@@ -414,7 +440,7 @@ export async function syncVault(
 		if (!hasLocal && hasRemote) {
 			const raw = await adapter.getText(path);
 			if (raw) {
-				const bundle = JSON.parse(raw) as RemoteNodeBundle;
+				const bundle = await parseAndVerifyRemoteBundle(key, id, raw);
 				await pullRemoteNode(bundle, remoteFile?.etag);
 			}
 			continue;
@@ -437,7 +463,7 @@ export async function syncVault(
 				await pushLocalNode(id);
 				continue;
 			}
-			const remoteBundle = JSON.parse(raw) as RemoteNodeBundle;
+			const remoteBundle = await parseAndVerifyRemoteBundle(key, id, raw);
 			const remoteChanged = remoteBundle.rev !== lastSyncedRev;
 
 			// Permanent purge handling
@@ -493,7 +519,7 @@ export async function syncVault(
 				// Another device pushed concurrently before our write! Re-read remote and resolve as conflict below.
 				const freshRaw = await adapter.getText(path);
 				if (!freshRaw) continue;
-				Object.assign(remoteBundle, JSON.parse(freshRaw) as RemoteNodeBundle);
+				Object.assign(remoteBundle, await parseAndVerifyRemoteBundle(key, id, freshRaw));
 			}
 			if (!localDirty && remoteChanged) {
 				await pullRemoteNode(remoteBundle, remoteFile.etag);

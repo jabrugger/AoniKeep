@@ -1,7 +1,8 @@
 import type { EncryptedEnvelope, VaultMeta } from '../types.js';
 
 export const DEFAULT_PBKDF2_ITERATIONS = 600_000;
-const PIN_PBKDF2_ITERATIONS = 100_000;
+const LEGACY_PIN_PBKDF2_ITERATIONS = 100_000;
+const PIN_PBKDF2_ITERATIONS = 600_000;
 const VERIFIER_SENTINEL = 'AONIKEEP_VAULT_V1';
 
 const textEncoder = new TextEncoder();
@@ -119,7 +120,11 @@ export async function sha256Hex(data: ArrayBuffer): Promise<string> {
 	return hex;
 }
 
-export async function hashPin(pin: string, saltBase64: string): Promise<string> {
+export async function hashPin(
+	pin: string,
+	saltBase64: string,
+	iterations = PIN_PBKDF2_ITERATIONS,
+): Promise<string> {
 	const subtle = globalThis.crypto.subtle;
 	const baseKey = await subtle.importKey('raw', textEncoder.encode(pin), 'PBKDF2', false, [
 		'deriveBits',
@@ -128,7 +133,7 @@ export async function hashPin(pin: string, saltBase64: string): Promise<string> 
 		{
 			name: 'PBKDF2',
 			salt: base64ToBytes(saltBase64),
-			iterations: PIN_PBKDF2_ITERATIONS,
+			iterations,
 			hash: 'SHA-256',
 		},
 		baseKey,
@@ -137,8 +142,13 @@ export async function hashPin(pin: string, saltBase64: string): Promise<string> 
 	return bytesToBase64(new Uint8Array(bits));
 }
 
-export async function verifyPin(pin: string, saltBase64: string, expectedHash: string): Promise<boolean> {
-	const actual = await hashPin(pin, saltBase64);
+export async function verifyPin(
+	pin: string,
+	saltBase64: string,
+	expectedHash: string,
+	iterations = LEGACY_PIN_PBKDF2_ITERATIONS,
+): Promise<boolean> {
+	const actual = await hashPin(pin, saltBase64, iterations);
 	if (actual.length !== expectedHash.length) return false;
 	let diff = 0;
 	for (let i = 0; i < actual.length; i++) {
@@ -159,9 +169,11 @@ export async function createVaultMeta(
 
 	let protectedPinSalt: string | null = null;
 	let protectedPinHash: string | null = null;
+	let protectedPinIterations: number | undefined;
 	if (options?.protectedPin && options.protectedPin.trim().length > 0) {
 		protectedPinSalt = bytesToBase64(randomBytes(16));
-		protectedPinHash = await hashPin(options.protectedPin, protectedPinSalt);
+		protectedPinIterations = options?.iterations ?? PIN_PBKDF2_ITERATIONS;
+		protectedPinHash = await hashPin(options.protectedPin, protectedPinSalt, protectedPinIterations);
 	}
 
 	const now = Date.now();
@@ -173,6 +185,7 @@ export async function createVaultMeta(
 		verifier,
 		protectedPinSalt,
 		protectedPinHash,
+		protectedPinIterations,
 		autoLockMinutes: options?.autoLockMinutes ?? 15,
 		createdAt: now,
 		updatedAt: now,

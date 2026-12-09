@@ -12,6 +12,7 @@ export interface VaultMeta {
 	verifier: EncryptedEnvelope;
 	protectedPinSalt: string | null;
 	protectedPinHash: string | null;
+	protectedPinIterations?: number;
 	autoLockMinutes: number;
 	createdAt: number;
 	updatedAt: number;
@@ -30,6 +31,7 @@ export interface NodeMeta {
 	createdAt: number;
 	updatedAt: number;
 	deletedAt: number | null;
+	purged?: boolean;
 	rev: number;
 }
 

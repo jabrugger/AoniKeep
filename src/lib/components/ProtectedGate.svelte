@@ -18,6 +18,8 @@
 			} else {
 				secret = '';
 			}
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'No se pudo desbloquear.';
 		} finally {
 			busy = false;
 		}
