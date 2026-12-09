@@ -34,8 +34,11 @@
 	let syncModalOpen = $state(false);
 	let portabilityOpen = $state(false);
 	let saveTimer: ReturnType<typeof setTimeout> | null = null;
+	let titleTimer: ReturnType<typeof setTimeout> | null = null;
 	let pendingSave: { store: VaultStore; id: string; content: string } | null = null;
+	let pendingTitle: { store: VaultStore; id: string; title: string } | null = null;
 	let draftTitle = $state('');
+	let lastTitleKey = '';
 	let editorRef = $state<{
 		openFind: (
 			withReplace?: boolean,
@@ -49,10 +52,23 @@
 	const activeContainer = $derived(containers.activeContainer);
 
 	$effect(() => {
-		draftTitle = activeVault?.selectedNode?.title ?? '';
+		const key = `${containers.activeId ?? ''}:${activeVault?.selectedNodeId ?? ''}`;
+		if (key !== lastTitleKey) {
+			lastTitleKey = key;
+			draftTitle = activeVault?.selectedNode?.title ?? '';
+		}
 	});
 
 	async function flushPendingSave(): Promise<void> {
+		if (titleTimer) {
+			clearTimeout(titleTimer);
+			titleTimer = null;
+		}
+		if (pendingTitle) {
+			const { store, id, title } = pendingTitle;
+			pendingTitle = null;
+			await store.updateNodeMeta(id, { title });
+		}
 		if (saveTimer) {
 			clearTimeout(saveTimer);
 			saveTimer = null;
@@ -81,16 +97,32 @@
 			void navigator.storage.persist().catch(() => {});
 		}
 
-		const cleanupNet = syncManager.initNetworkListeners(() => {
+		const runAutoSyncIfDue = async (force = false) => {
 			const c = containers.activeContainer;
 			const v = containers.activeVault;
-			if (c && v && v.status === 'unlocked' && syncManager.isConnected(c.id)) {
-				const cfg = syncManager.getConfig(c.id, c.name);
-				if (cfg.autoSync) {
-					void syncManager.syncNow(c.id, c.name, v).catch(() => {});
-				}
+			if (!c || !v || v.status !== 'unlocked' || !syncManager.isConnected(c.id)) return;
+			const cfg = syncManager.getConfig(c.id, c.name);
+			if (!cfg.autoSync) return;
+			if (!force && cfg.lastSyncAt) {
+				const intervalMs = Math.max(1, cfg.intervalMinutes || 5) * 60_000;
+				if (Date.now() - cfg.lastSyncAt < intervalMs) return;
 			}
+			await flushPendingSave();
+			await syncManager.syncNow(c.id, c.name, v).catch(() => {});
+		};
+
+		const cleanupNet = syncManager.initNetworkListeners(() => {
+			void runAutoSyncIfDue(true);
 		});
+		const autoSyncTimer = setInterval(() => {
+			void runAutoSyncIfDue(false);
+		}, 60_000);
+
+		const onPageHide = () => {
+			void flushPendingSave();
+		};
+		window.addEventListener('pagehide', onPageHide);
+		window.addEventListener('beforeunload', onPageHide);
 
 		const onActivity = () => containers.touchActiveActivity();
 		const onGlobalKeyDown = (e: KeyboardEvent) => {
@@ -113,8 +145,11 @@
 			window.removeEventListener('pointerdown', onActivity);
 			window.removeEventListener('keydown', onActivity);
 			window.removeEventListener('keydown', onGlobalKeyDown);
+			window.removeEventListener('pagehide', onPageHide);
+			window.removeEventListener('beforeunload', onPageHide);
+			clearInterval(autoSyncTimer);
 			cleanupNet();
-			flushPendingSave();
+			void flushPendingSave();
 		};
 	});
 
@@ -123,7 +158,18 @@
 		const store = activeVault;
 		const id = store?.selectedNodeId;
 		if (!store || !id) return;
-		void store.updateNodeMeta(id, { title: value });
+		if (pendingTitle && (pendingTitle.store !== store || pendingTitle.id !== id)) {
+			void flushPendingSave();
+		}
+		pendingTitle = { store, id, title: value };
+		if (titleTimer) clearTimeout(titleTimer);
+		titleTimer = setTimeout(() => {
+			if (pendingTitle) {
+				const { store: s, id: nid, title: t } = pendingTitle;
+				pendingTitle = null;
+				void s.updateNodeMeta(nid, { title: t });
+			}
+		}, 200);
 	}
 
 	function onEditorChange(content: string) {

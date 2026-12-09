@@ -94,9 +94,19 @@ export class VaultDb {
 		const db = await this.dbPromise;
 		const records = await db.getAll('node_meta');
 		const visible = records.filter((rec) => !rec.purged);
-		const decrypted = await Promise.all(
+		// Quarantine any corrupted record instead of failing the entire vault unlock.
+		const settled = await Promise.allSettled(
 			visible.map((rec) => decryptJson<NodeMeta>(key, rec.envelope)),
 		);
+		const decrypted: NodeMeta[] = [];
+		for (let i = 0; i < settled.length; i++) {
+			const item = settled[i];
+			if (item.status === 'fulfilled') {
+				decrypted.push(item.value);
+			} else {
+				console.warn(`[AoniKeep] Nodo corrupto puesto en cuarentena: ${visible[i].id}`);
+			}
+		}
 		return decrypted;
 	}
 

@@ -50,6 +50,7 @@
 		type FindStatus,
 	} from '../editor/documentFind.js';
 	import {
+		isSafeExternalUrl,
 		makeAttachmentLink,
 		makeNodeLink,
 		parseAttachmentLink,
@@ -84,7 +85,9 @@
 	let imageInput = $state<HTMLInputElement>();
 	let fileInput = $state<HTMLInputElement>();
 	let findBar = $state<{ focus: () => void }>();
-	let editor = $state<Editor | null>(null);
+	// Keep Milkdown Editor out of Svelte 5 deep $state proxy to preserve ProseMirror object identity.
+	let editor: Editor | null = null;
+	let editorReady = $state(false);
 	let activeTools = $state<Set<string>>(new Set());
 
 	let findOpen = $state(false);
@@ -229,6 +232,7 @@
 					return;
 				}
 				editor = created;
+				editorReady = true;
 				queueMicrotask(hydrateEncryptedImages);
 			});
 
@@ -246,8 +250,8 @@
 
 	// Re-seed the single living editor instance when switching nodes or loading external content.
 	$effect(() => {
+		if (!editorReady || !editor) return;
 		const current = editor;
-		if (!current) return;
 		const switchingNode = nodeId !== lastNodeId;
 		if (!switchingNode && value === lastEmitted) return;
 		lastNodeId = nodeId;
@@ -360,8 +364,8 @@
 			const { from, to } = view.state.selection;
 			return view.state.doc.textBetween(from, to);
 		});
-		const url = window.prompt('URL del enlace:', 'https://');
-		if (!url || !url.trim()) return;
+		const url = window.prompt('URL del enlace (https://…):', 'https://');
+		if (!url || !isSafeExternalUrl(url)) return;
 		editor.action(insert(`[${selected || url.trim()}](${url.trim()})`));
 		focus();
 	}
@@ -459,7 +463,9 @@
 
 		if (e.ctrlKey || e.metaKey || readOnly) {
 			e.preventDefault();
-			window.open(href, '_blank', 'noopener,noreferrer');
+			if (isSafeExternalUrl(href)) {
+				window.open(href, '_blank', 'noopener,noreferrer');
+			}
 		}
 	}
 

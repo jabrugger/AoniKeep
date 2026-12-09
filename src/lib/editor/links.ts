@@ -21,6 +21,22 @@ export function parseAttachmentLink(href: string | null | undefined): string | n
 	return raw ? decodeURIComponent(raw) : null;
 }
 
+/**
+ * Allows only safe external URL schemes (http, https, mailto).
+ * Blocks `javascript:`, `vbscript:`, `data:`, etc. against XSS.
+ */
+export function isSafeExternalUrl(href: string | null | undefined): boolean {
+	if (!href) return false;
+	const trimmed = href.trim();
+	if (!trimmed) return false;
+	try {
+		const parsed = new URL(trimmed);
+		return parsed.protocol === 'https:' || parsed.protocol === 'http:' || parsed.protocol === 'mailto:';
+	} catch {
+		return false;
+	}
+}
+
 export function formatFileSize(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`;
 	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;

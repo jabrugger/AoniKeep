@@ -368,6 +368,10 @@ export class VaultStore {
 		const run = async () => {
 			const now = Date.now();
 			const prevBody = this.bodyCache.get(id) ?? (await this.db.getNodeBody(key, id));
+			// Skip no-op writes so switching/re-seeding nodes never inflates rev or rewrites IndexedDB.
+			if (prevBody && prevBody.content === content) {
+				return;
+			}
 
 			// Auto-snapshot previous state (throttled to at most once per minute per node)
 			// so the user can always rewind changes without bloating IndexedDB.

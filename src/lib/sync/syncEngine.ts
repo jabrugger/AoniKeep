@@ -358,7 +358,56 @@ export async function syncVault(
 		const path = nodePath(id);
 
 		if (hasLocal && !hasRemote) {
-			await pushLocalNode(id);
+			// Guard against Drive files.list eventual consistency: verify remote does not already exist!
+			const outcome = await pushLocalNode(id, undefined, null);
+			if (outcome === 'pushed') continue;
+			// File actually existed remotely despite missing from listFiles() -> fetch and reconcile below!
+			const freshRaw = await adapter.getText(path);
+			if (!freshRaw) continue;
+			const remoteBundle = JSON.parse(freshRaw) as RemoteNodeBundle;
+			const localDirty = Boolean(localMetaRec!.dirty || localBodyRec?.dirty);
+			if (!localDirty) {
+				await pullRemoteNode(remoteBundle);
+			} else {
+				summary.conflicts++;
+				const localUpdatedAt = Math.max(localMetaRec!.updatedAt, localBodyRec?.updatedAt ?? 0);
+				const localWins = localUpdatedAt >= remoteBundle.updatedAt;
+				const conflictDate = new Date(summary.timestamp).toLocaleString();
+				const loserMeta = localWins
+					? await decryptJson<NodeMeta>(key, remoteBundle.metaEnvelope)
+					: await decryptJson<NodeMeta>(key, localMetaRec!.envelope);
+				const loserBody = localWins
+					? remoteBundle.bodyEnvelope
+						? await decryptJson<NodeBody>(key, remoteBundle.bodyEnvelope)
+						: null
+					: localBodyRec
+						? await decryptJson<NodeBody>(key, localBodyRec.envelope)
+						: null;
+				await createConflictCopy(loserMeta, loserBody, `Conflicto ${conflictDate}`);
+				if (localWins) {
+					await pushLocalNode(id, Math.max(remoteBundle.rev, syncedNodeRevs[id] ?? 0) + 1);
+				} else {
+					await db.putRawNodeMetaRecord({
+						id: remoteBundle.id,
+						envelope: remoteBundle.metaEnvelope,
+						updatedAt: remoteBundle.updatedAt,
+						dirty: false,
+						deleted: remoteBundle.deleted,
+						purged: false,
+					});
+					if (remoteBundle.bodyEnvelope) {
+						await db.putRawNodeBodyRecord({
+							id: remoteBundle.id,
+							envelope: remoteBundle.bodyEnvelope,
+							updatedAt: remoteBundle.updatedAt,
+							dirty: false,
+						});
+					}
+					syncedNodeRevs[remoteBundle.id] = remoteBundle.rev;
+					summary.pulledNodes++;
+					options?.onNodePulled?.(remoteBundle.id);
+				}
+			}
 			continue;
 		}
 

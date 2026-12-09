@@ -158,19 +158,33 @@ export class GoogleDriveAdapter implements SyncAdapter {
 	}
 
 	private async authedFetch(url: string, init?: RequestInit): Promise<Response> {
-		if (!this.accessToken) throw new Error('Google Drive no está conectado.');
-		const headers = new Headers(init?.headers);
-		headers.set('Authorization', `Bearer ${this.accessToken}`);
-		const res = await fetch(url, { ...init, headers });
-		if (res.status === 401) {
-			this.accessToken = null;
-			throw new Error('La sesión de Google Drive expiró. Volvé a conectar.');
+		const maxRetries = 3;
+		for (let attempt = 0; attempt <= maxRetries; attempt++) {
+			if (!this.accessToken) throw new Error('Google Drive no está conectado.');
+			const headers = new Headers(init?.headers);
+			headers.set('Authorization', `Bearer ${this.accessToken}`);
+			const res = await fetch(url, { ...init, headers });
+			if (res.status === 401) {
+				this.accessToken = null;
+				throw new Error('La sesión de Google Drive expiró. Volvé a conectar.');
+			}
+			const retryable = res.status === 429 || (res.status >= 500 && res.status <= 504);
+			if (retryable && attempt < maxRetries) {
+				const retryAfterHeader = res.headers.get('Retry-After');
+				const retryAfterMs = retryAfterHeader ? Number(retryAfterHeader) * 1000 : NaN;
+				const backoffMs = Number.isFinite(retryAfterMs)
+					? Math.min(retryAfterMs, 10_000)
+					: 500 * Math.pow(2, attempt);
+				await new Promise((r) => setTimeout(r, backoffMs));
+				continue;
+			}
+			if (!res.ok) {
+				const errText = await res.text().catch(() => res.statusText);
+				throw new Error(`Google Drive error (${res.status}): ${errText}`);
+			}
+			return res;
 		}
-		if (!res.ok) {
-			const errText = await res.text().catch(() => res.statusText);
-			throw new Error(`Google Drive error (${res.status}): ${errText}`);
-		}
-		return res;
+		throw new Error('Google Drive no respondió tras varios reintentos.');
 	}
 
 	private async ensureFolder(): Promise<string> {

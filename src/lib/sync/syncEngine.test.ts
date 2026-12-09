@@ -733,4 +733,47 @@ describe('syncEngine (E2EE granular sync & conflict resolution)', () => {
 		expect(copy).toBeDefined();
 		expect((await dbB.getNodeBody(keyB, copy!.id))?.content).toBe('edit-B');
 	});
+
+	it('does NOT overwrite a newer remote node when Drive files.list is eventually consistent (stale list)', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`ec-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`ec-b-${crypto.randomUUID()}`);
+		const { meta, key: keyA } = await createVaultMeta('ec-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'ec-pass');
+
+		const now = Date.now();
+		const baseNode: NodeMeta = {
+			id: 'ec1',
+			parentId: null,
+			order: 0,
+			title: 'Nota EC',
+			icon: null,
+			color: null,
+			isReadOnly: false,
+			isProtected: false,
+			attachmentIds: [],
+			createdAt: now,
+			updatedAt: now,
+			deletedAt: null,
+			rev: 1,
+		};
+		// B already uploaded a newer rev=3 to Drive
+		await dbB.saveNodeMeta(keyB, { ...baseNode, rev: 3, updatedAt: now + 5000 }, true);
+		await dbB.saveNodeBody(keyB, { id: 'ec1', content: 'version-nueva-en-Drive', updatedAt: now + 5000, rev: 3 }, true);
+		await syncVault(dbB, keyB, remote, {});
+
+		// A has an older rev=1 locally, AND Drive's files.list momentarily omits nodes/ec1.enc!
+		await dbA.saveNodeMeta(keyA, { ...baseNode, rev: 1, updatedAt: now }, true);
+		await dbA.saveNodeBody(keyA, { id: 'ec1', content: 'version-vieja-en-A', updatedAt: now, rev: 1 }, true);
+
+		const origList = remote.listFiles.bind(remote);
+		remote.listFiles = async () => (await origList()).filter((f) => f.path !== 'nodes/ec1.enc');
+
+		const resA = await syncVault(dbA, keyA, remote, {});
+		expect(resA.summary.conflicts).toBe(1);
+		// Remote newer version must NOT have been silently overwritten with A's older version!
+		expect((await dbA.getNodeBody(keyA, 'ec1'))?.content).toBe('version-nueva-en-Drive');
+	});
 });

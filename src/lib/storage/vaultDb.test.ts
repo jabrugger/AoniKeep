@@ -90,4 +90,36 @@ describe('VaultDb', () => {
 		await db.deleteAttachment('att-1');
 		expect(await db.getAttachment(key, 'att-1')).toBeNull();
 	});
+
+	it('quarantines a corrupted node_meta record without blocking unlock of healthy nodes', async () => {
+		const db = createTestDb();
+		const { key } = await createVaultMeta('quarantine-pass', { iterations: 1000 });
+		const now = Date.now();
+		await db.saveNodeMeta(key, {
+			id: 'healthy',
+			parentId: null,
+			order: 0,
+			title: 'Sana',
+			icon: null,
+			color: null,
+			isReadOnly: false,
+			isProtected: false,
+			attachmentIds: [],
+			createdAt: now,
+			updatedAt: now,
+			deletedAt: null,
+			rev: 1,
+		});
+		// Inject a corrupted encrypted record directly
+		await db.putRawNodeMetaRecord({
+			id: 'corrupt',
+			envelope: { v: 1, iv: 'AAAAAAAAAAAAAAAA', ct: 'BADDATA===' },
+			updatedAt: now,
+			dirty: false,
+			deleted: false,
+		});
+
+		const loaded = await db.getAllNodeMeta(key);
+		expect(loaded.map((n) => n.id)).toEqual(['healthy']);
+	});
 });
