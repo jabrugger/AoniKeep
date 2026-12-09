@@ -584,41 +584,61 @@ describe('syncEngine (E2EE granular sync & conflict resolution)', () => {
 		};
 		expect(cleanedRemoteMeta.protectedPinHash).toBeNull();
 
-		// A permanently purges x1 (including its attachment attX); B edits x1 offline AND adds a new attachment attNew!
+		// A permanently purges x1 (including its attachment attX); B edits x1 offline AND adds 4 attachments in non-lexical order!
 		await dbA.purgeNodePermanently('x1', true);
-		const newAttBytes = new Uint8Array(new ArrayBuffer(3));
-		newAttBytes.set([9, 9, 9]);
-		await dbB.saveAttachment(
-			keyB,
-			{ id: 'attNew', nodeId: 'x1', name: 'nuevo.png', mimeType: 'image/png', size: 3, sha256: 'n', createdAt: now + 2000 },
-			newAttBytes,
-			true,
-		);
+		const newAttSpecs = [
+			{ id: 'z-att-1', name: 'uno.png', byte: 11 },
+			{ id: 'a-att-2', name: 'dos.png', byte: 22 },
+			{ id: 'm-att-3', name: 'tres.png', byte: 33 },
+			{ id: 'b-att-4', name: 'cuatro.png', byte: 44 },
+		];
+		for (const spec of newAttSpecs) {
+			const buf = new Uint8Array(new ArrayBuffer(2));
+			buf.set([spec.byte, spec.byte]);
+			await dbB.saveAttachment(
+				keyB,
+				{ id: spec.id, nodeId: 'x1', name: spec.name, mimeType: 'image/png', size: 2, sha256: spec.id, createdAt: now + 2000 },
+				buf,
+				true,
+			);
+		}
 		const bMetaX1 = (await dbB.getAllNodeMeta(keyB)).find((n) => n.id === 'x1')!;
 		await dbB.saveNodeMeta(
 			keyB,
-			{ ...bMetaX1, attachmentIds: ['attX', 'attNew'], updatedAt: now + 2000, rev: 2 },
+			{ ...bMetaX1, attachmentIds: ['attX', ...newAttSpecs.map((s) => s.id)], updatedAt: now + 2000, rev: 2 },
 			true,
 		);
 		await dbB.saveNodeBody(
 			keyB,
-			{ id: 'x1', content: 'trabajo valioso de B ![img](aonikeep://attachment/attNew)', updatedAt: now + 2000, rev: 2 },
+			{
+				id: 'x1',
+				content: newAttSpecs.map((s) => `![${s.name}](aonikeep://attachment/${s.id})`).join('\n'),
+				updatedAt: now + 2000,
+				rev: 2,
+			},
 			true,
 		);
 
 		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
 		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
 
-		// Original x1 and attX are purged, AND B's conflict copy rescued attNew!
+		// Original x1 and attX are purged, AND every rescued link points to the EXACT matching attachment!
 		expect(await dbB.getAttachment(keyB, 'attX')).toBeNull();
 		const bMetas = await dbB.getAllNodeMeta(keyB);
 		expect(bMetas.some((n) => n.id === 'x1')).toBe(false);
 		const conflictCopy = bMetas.find((n) => n.title.includes('Editada tras eliminación'))!;
 		expect(conflictCopy).toBeDefined();
-		expect(conflictCopy.attachmentIds.length).toBeGreaterThanOrEqual(1);
 
-		const rescuedAtts = await dbB.getAttachmentMetasByNode(keyB, conflictCopy.id);
-		expect(rescuedAtts.some((a) => a.name === 'nuevo.png')).toBe(true);
+		const rescuedBody = (await dbB.getNodeBody(keyB, conflictCopy.id))!.content;
+		for (const spec of newAttSpecs) {
+			const match = new RegExp(`!\\[${spec.name.replace('.', '\\.')}\\]\\(aonikeep://attachment/([^)]+)\\)`).exec(
+				rescuedBody,
+			);
+			expect(match).not.toBeNull();
+			const linkedAtt = await dbB.getAttachment(keyB, match![1]);
+			expect(linkedAtt?.meta.name).toBe(spec.name);
+			expect(linkedAtt?.bytes[0]).toBe(spec.byte);
+		}
 	});
 
 	it('migrates legacy saved syncConfig without googleDriveSpace to visible drive folder', () => {

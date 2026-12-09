@@ -255,6 +255,7 @@ export async function syncVault(
 		const conflictsRoot = await ensureConflictsRoot(db, key);
 		const conflictCopyId = globalThis.crypto.randomUUID();
 		const rescuedAttIds: string[] = [];
+		const rescuedAttIdMap = new Map<string, string>();
 
 		// When rescuing a locally edited node whose original was purged remotely,
 		// re-attach its active local attachments to the conflict copy BEFORE purging originalId.
@@ -268,20 +269,18 @@ export async function syncVault(
 						const clonedMeta = { ...dec.meta, id: newAttId, nodeId: conflictCopyId };
 						await db.saveAttachment(key, clonedMeta, dec.bytes, true);
 						rescuedAttIds.push(newAttId);
+						rescuedAttIdMap.set(attRec.id, newAttId);
 					}
 				}
 			}
 		}
 
 		let rescuedContent = loserBody?.content ?? '';
-		if (rescueLocalAttachmentsFromNodeId && rescuedAttIds.length > 0) {
-			const oldAtts = loserMeta.attachmentIds ?? [];
-			for (let i = 0; i < Math.min(oldAtts.length, rescuedAttIds.length); i++) {
-				rescuedContent = rescuedContent.replaceAll(
-					`aonikeep://attachment/${oldAtts[i]}`,
-					`aonikeep://attachment/${rescuedAttIds[i]}`,
-				);
-			}
+		for (const [oldId, newId] of rescuedAttIdMap.entries()) {
+			rescuedContent = rescuedContent.replaceAll(
+				`aonikeep://attachment/${oldId}`,
+				`aonikeep://attachment/${newId}`,
+			);
 		}
 
 		const conflictCopyMeta: NodeMeta = {
