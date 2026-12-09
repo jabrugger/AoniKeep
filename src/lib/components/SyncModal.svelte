@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { syncManager } from '../stores/sync.svelte.js';
 	import type { VaultStore } from '../stores/vault.svelte.js';
+	import { isTauriDesktop } from '../sync/googleAuth.js';
 
 	interface Props {
 		containerId: string;
@@ -13,15 +14,18 @@
 
 	let cfg = $state(syncManager.getConfig('', ''));
 	let manualToken = $state('');
-	let showManual = $state(false);
 	let busy = $state(false);
+	let disconnecting = $state(false);
 	let localError = $state<string | null>(null);
+	const desktopMode = isTauriDesktop();
 
 	$effect(() => {
 		cfg = syncManager.getConfig(containerId, containerName);
+		void syncManager.restoreSession(containerId, containerName);
 	});
 
 	const connected = $derived(syncManager.isConnected(containerId));
+	const sessionExpired = $derived(syncManager.isSessionExpired(containerId));
 	const status = $derived(syncManager.getStatus(containerId));
 	const summary = $derived(syncManager.summaryByContainer[containerId] ?? null);
 	const syncError = $derived(localError ?? syncManager.errorByContainer[containerId] ?? null);
@@ -53,7 +57,18 @@
 		saveFields();
 		syncManager.setManualToken(containerId, containerName, manualToken);
 		manualToken = '';
-		showManual = false;
+	}
+
+	async function handleDisconnect() {
+		localError = null;
+		disconnecting = true;
+		try {
+			await syncManager.disconnect(containerId);
+		} catch (err) {
+			localError = err instanceof Error ? err.message : 'No se pudo desconectar.';
+		} finally {
+			disconnecting = false;
+		}
 	}
 
 	async function handleSyncNow() {
@@ -119,19 +134,16 @@
 					placeholder={`AoniKeep - ${containerName}`} />
 			</label>
 
-			<label class="field">
-				<span>Google OAuth Client ID (alcance <code>{cfg.googleDriveSpace === 'appDataFolder' ? 'drive.appdata' : 'drive.file'}</code>)</span>
-				<input
-					type="text"
-					bind:value={cfg.googleClientId}
-					onblur={saveFields}
-					placeholder="1234567890-xxxx.apps.googleusercontent.com" />
-			</label>
-
 			<label class="checkbox-row">
 				<input type="checkbox" bind:checked={cfg.autoSync} onchange={saveFields} />
 				<span>Sincronizar automáticamente al reconectar</span>
 			</label>
+
+			{#if sessionExpired && !connected}
+				<div class="expired-banner">
+					La sesión de Google Drive venció. Hacé clic abajo para reconectar con tu cuenta.
+				</div>
+			{/if}
 
 			<div class="actions-row">
 				{#if !connected}
@@ -140,42 +152,58 @@
 						class="primary-btn"
 						disabled={busy}
 						onclick={() => void handleConnect()}>
-						{busy ? 'Conectando…' : 'Conectar Google Drive'}
-					</button>
-					<button
-						type="button"
-						class="sec-btn"
-						onclick={() => (showManual = !showManual)}>
-						Token manual
+						{#if busy}
+							{desktopMode ? 'Esperando autorización en el navegador…' : 'Conectando…'}
+						{:else}
+							{sessionExpired ? 'Reconectar Google Drive' : 'Conectar Google Drive'}
+						{/if}
 					</button>
 				{:else}
 					<button
 						type="button"
 						class="primary-btn"
-						disabled={busy || status === 'syncing' || !syncManager.online}
+						disabled={busy || disconnecting || status === 'syncing' || !syncManager.online}
 						onclick={() => void handleSyncNow()}>
 						{status === 'syncing' ? 'Sincronizando…' : '🔄 Sincronizar ahora'}
 					</button>
 					<button
 						type="button"
 						class="sec-btn"
-						onclick={() => syncManager.disconnect(containerId)}>
-						Desconectar
+						disabled={busy || disconnecting}
+						onclick={() => void handleDisconnect()}>
+						{disconnecting ? 'Desconectando…' : 'Desconectar'}
 					</button>
 				{/if}
 			</div>
 
-			{#if showManual && !connected}
-				<div class="manual-box">
-					<input
-						type="password"
-						bind:value={manualToken}
-						placeholder="Pegar OAuth Bearer Access Token…" />
-					<button type="button" class="sec-btn" onclick={handleApplyManualToken}>
-						Usar token
-					</button>
+			<details class="advanced-box">
+				<summary>Opciones avanzadas</summary>
+				<div class="advanced-body">
+					<label class="field">
+						<span>
+							Google OAuth Client ID personalizado
+							<small>(opcional — alcance <code>{cfg.googleDriveSpace === 'appDataFolder' ? 'drive.appdata' : 'drive.file'}</code>)</small>
+						</span>
+						<input
+							type="text"
+							bind:value={cfg.googleClientId}
+							onblur={saveFields}
+							placeholder="Dejá vacío para usar el Client ID incluido" />
+					</label>
+
+					{#if !connected}
+						<div class="manual-box">
+							<input
+								type="password"
+								bind:value={manualToken}
+								placeholder="Pegar OAuth Bearer Access Token…" />
+							<button type="button" class="sec-btn" onclick={handleApplyManualToken}>
+								Usar token
+							</button>
+						</div>
+					{/if}
 				</div>
-			{/if}
+			</details>
 
 			{#if syncError}
 				<p class="error" role="alert">{syncError}</p>
@@ -313,6 +341,36 @@
 		color: var(--fg-primary);
 		font-size: 0.84rem;
 		cursor: pointer;
+	}
+
+	.expired-banner {
+		padding: 8px 10px;
+		border-radius: 8px;
+		background: color-mix(in srgb, var(--warning) 15%, transparent);
+		border: 1px solid color-mix(in srgb, var(--warning) 40%, transparent);
+		color: var(--fg-primary);
+		font-size: 0.82rem;
+	}
+
+	.advanced-box {
+		border: 1px solid var(--border-subtle);
+		border-radius: 9px;
+		padding: 8px 10px;
+		background: var(--bg-surface);
+	}
+
+	.advanced-box summary {
+		cursor: pointer;
+		font-size: 0.8rem;
+		color: var(--fg-muted);
+		user-select: none;
+	}
+
+	.advanced-body {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		margin-top: 10px;
 	}
 
 	.manual-box {

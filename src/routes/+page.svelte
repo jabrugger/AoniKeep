@@ -59,6 +59,12 @@
 		}
 	});
 
+	$effect(() => {
+		if (activeContainer) {
+			void syncManager.restoreSession(activeContainer.id, activeContainer.name);
+		}
+	});
+
 	async function flushPendingSave(): Promise<void> {
 		if (titleTimer) {
 			clearTimeout(titleTimer);

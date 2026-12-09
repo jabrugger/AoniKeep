@@ -2,9 +2,10 @@ import type { GoogleDriveSpace, RemoteFileMeta, SyncAdapter } from './types.js';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
-const SCOPE_DRIVE_FILE = 'https://www.googleapis.com/auth/drive.file';
-const SCOPE_APP_DATA = 'https://www.googleapis.com/auth/drive.appdata';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
+const REFRESH_SKEW_MS = 60_000;
+
+export type TokenRefresher = () => Promise<{ accessToken: string; expiresAt: number }>;
 
 function pathToDriveName(path: string): string {
 	return path.replaceAll('/', '__');
@@ -26,89 +27,13 @@ interface DriveFileEntry {
 	md5Checksum?: string;
 }
 
-/**
- * Loads Google Identity Services (GIS) lazily and requests an OAuth 2.0 access token
- * scoped strictly to `drive.file` (files created by AoniKeep).
- */
-export async function requestGoogleDriveToken(
-	clientId: string,
-	space: GoogleDriveSpace = 'appDataFolder',
-): Promise<string> {
-	if (!clientId.trim()) {
-		throw new Error('Configurá tu Google OAuth Client ID primero.');
-	}
-
-	await ensureGisLoaded();
-
-	const scope = space === 'appDataFolder' ? SCOPE_APP_DATA : SCOPE_DRIVE_FILE;
-
-	return new Promise<string>((resolve, reject) => {
-		const googleObj = (
-			window as unknown as {
-				google?: {
-					accounts?: {
-						oauth2?: {
-							initTokenClient: (cfg: {
-								client_id: string;
-								scope: string;
-								callback: (resp: { access_token?: string; error?: string }) => void;
-							}) => { requestAccessToken: (opts?: { prompt?: string }) => void };
-						};
-					};
-				};
-			}
-		).google;
-
-		const oauth2 = googleObj?.accounts?.oauth2;
-		if (!oauth2) {
-			reject(new Error('No se pudo cargar Google Identity Services.'));
-			return;
-		}
-
-		const client = oauth2.initTokenClient({
-			client_id: clientId.trim(),
-			scope,
-			callback: (resp) => {
-				if (resp.error || !resp.access_token) {
-					reject(new Error(resp.error || 'Autorización de Google cancelada.'));
-					return;
-				}
-				resolve(resp.access_token);
-			},
-		});
-		client.requestAccessToken({ prompt: 'select_account' });
-	});
-}
-
-function ensureGisLoaded(): Promise<void> {
-	if (typeof window === 'undefined') return Promise.reject(new Error('No hay entorno de navegador'));
-	if ((window as unknown as { google?: { accounts?: { oauth2?: unknown } } }).google?.accounts?.oauth2) {
-		return Promise.resolve();
-	}
-	return new Promise((resolve, reject) => {
-		const existing = document.querySelector<HTMLScriptElement>('script[data-aonikeep-gis="1"]');
-		if (existing) {
-			existing.addEventListener('load', () => resolve(), { once: true });
-			existing.addEventListener('error', () => reject(new Error('Error cargando Google OAuth')), {
-				once: true,
-			});
-			return;
-		}
-		const script = document.createElement('script');
-		script.src = 'https://accounts.google.com/gsi/client';
-		script.async = true;
-		script.defer = true;
-		script.dataset.aonikeepGis = '1';
-		script.onload = () => resolve();
-		script.onerror = () => reject(new Error('No se pudo cargar https://accounts.google.com/gsi/client'));
-		document.head.appendChild(script);
-	});
-}
-
 export class GoogleDriveAdapter implements SyncAdapter {
 	readonly kind = 'google-drive' as const;
 
 	private accessToken: string | null = null;
+	private tokenExpiresAt: number | null = null;
+	private tokenRefresher: TokenRefresher | null = null;
+	private refreshInFlight: Promise<string> | null = null;
 	private folderName: string;
 	private space: GoogleDriveSpace;
 	private folderId: string | null = null;
@@ -118,15 +43,32 @@ export class GoogleDriveAdapter implements SyncAdapter {
 		folderName: string,
 		accessToken?: string | null,
 		space: GoogleDriveSpace = 'appDataFolder',
+		tokenExpiresAt?: number | null,
+		tokenRefresher?: TokenRefresher | null,
 	) {
 		this.folderName = folderName.trim() || 'AoniKeep';
 		this.accessToken = accessToken ?? null;
+		this.tokenExpiresAt = tokenExpiresAt ?? null;
+		this.tokenRefresher = tokenRefresher ?? null;
 		this.space = space;
 	}
 
-	setAccessToken(token: string | null): void {
+	getAccessToken(): string | null {
+		return this.accessToken;
+	}
+
+	setAccessToken(token: string | null, expiresAt: number | null = null): void {
 		this.accessToken = token;
-		if (!token) {
+		this.tokenExpiresAt = token ? expiresAt : null;
+		if (!token && !this.tokenRefresher) {
+			this.folderId = null;
+			this.fileIdByPath.clear();
+		}
+	}
+
+	setTokenRefresher(refresher: TokenRefresher | null): void {
+		this.tokenRefresher = refresher;
+		if (!refresher && !this.accessToken) {
 			this.folderId = null;
 			this.fileIdByPath.clear();
 		}
@@ -154,19 +96,75 @@ export class GoogleDriveAdapter implements SyncAdapter {
 	}
 
 	isConnected(): boolean {
-		return Boolean(this.accessToken);
+		return Boolean(this.accessToken || this.tokenRefresher);
+	}
+
+	private isTokenExpiringSoon(): boolean {
+		return this.tokenExpiresAt !== null && Date.now() >= this.tokenExpiresAt - REFRESH_SKEW_MS;
+	}
+
+	private async refreshTokenOnce(): Promise<string> {
+		if (!this.tokenRefresher) {
+			this.accessToken = null;
+			this.tokenExpiresAt = null;
+			throw new Error('La sesión de Google Drive venció. Reconectá con un clic.');
+		}
+		if (!this.refreshInFlight) {
+			const refresher = this.tokenRefresher;
+			this.refreshInFlight = refresher()
+				.then((res) => {
+					this.accessToken = res.accessToken;
+					this.tokenExpiresAt = res.expiresAt;
+					return res.accessToken;
+				})
+				.catch((err) => {
+					this.accessToken = null;
+					this.tokenExpiresAt = null;
+					this.tokenRefresher = null;
+					throw err;
+				})
+				.finally(() => {
+					this.refreshInFlight = null;
+				});
+		}
+		return this.refreshInFlight;
+	}
+
+	private async ensureValidToken(forceRefresh = false): Promise<string> {
+		if (!forceRefresh && this.accessToken && !this.isTokenExpiringSoon()) {
+			return this.accessToken;
+		}
+		if (this.tokenRefresher) {
+			return this.refreshTokenOnce();
+		}
+		if (this.accessToken && this.tokenExpiresAt !== null && Date.now() >= this.tokenExpiresAt) {
+			this.accessToken = null;
+			this.tokenExpiresAt = null;
+			throw new Error('La sesión de Google Drive venció. Reconectá con un clic.');
+		}
+		if (!this.accessToken) {
+			throw new Error('Google Drive no está conectado.');
+		}
+		return this.accessToken;
 	}
 
 	private async authedFetch(url: string, init?: RequestInit): Promise<Response> {
 		const maxRetries = 3;
+		let refreshedOn401 = false;
 		for (let attempt = 0; attempt <= maxRetries; attempt++) {
-			if (!this.accessToken) throw new Error('Google Drive no está conectado.');
+			const token = await this.ensureValidToken(false);
 			const headers = new Headers(init?.headers);
-			headers.set('Authorization', `Bearer ${this.accessToken}`);
+			headers.set('Authorization', `Bearer ${token}`);
 			const res = await fetch(url, { ...init, headers });
 			if (res.status === 401) {
+				if (this.tokenRefresher && !refreshedOn401) {
+					refreshedOn401 = true;
+					await this.ensureValidToken(true);
+					continue;
+				}
 				this.accessToken = null;
-				throw new Error('La sesión de Google Drive expiró. Volvé a conectar.');
+				this.tokenExpiresAt = null;
+				throw new Error('La sesión de Google Drive venció. Reconectá con un clic.');
 			}
 			const retryable = res.status === 429 || (res.status >= 500 && res.status <= 504);
 			if (retryable && attempt < maxRetries) {

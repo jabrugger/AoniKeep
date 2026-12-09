@@ -37,7 +37,6 @@
 	let driveTabName = $state('');
 	let driveClientId = $state('');
 	let driveManualToken = $state('');
-	let showManualToken = $state(false);
 	let drivePassword = $state('');
 
 	// 3. Import from offline backup
@@ -94,7 +93,7 @@
 
 		busy = true;
 		try {
-			const { vaultMeta, accessToken } = await syncManager.fetchRemoteVaultMetaFromGoogleDrive({
+			const { vaultMeta, session } = await syncManager.fetchRemoteVaultMetaFromGoogleDrive({
 				folderName: driveFolder.trim(),
 				space: driveSpace,
 				googleClientId: driveClientId.trim(),
@@ -117,7 +116,7 @@
 				folderName: driveFolder.trim(),
 				autoSync: true,
 			});
-			syncManager.setManualToken(entry.id, entry.name, accessToken);
+			await syncManager.attachLinkedSession(entry.id, entry.name, session);
 			await syncManager.syncNow(entry.id, entry.name, store);
 
 			drivePassword = '';
@@ -328,21 +327,23 @@
 				</label>
 
 				<label class="field">
-					<span>Google OAuth Client ID</span>
-					<input type="text" bind:value={driveClientId} placeholder="xxxx.apps.googleusercontent.com" disabled={busy} />
-				</label>
-
-				<label class="field">
 					<span>Clave maestra del contenedor</span>
 					<input type="password" bind:value={drivePassword} autocomplete="current-password" placeholder="••••••••" required disabled={busy} />
 				</label>
 
-				{#if showManualToken}
-					<label class="field">
-						<span>Token manual (OAuth Bearer)</span>
-						<input type="password" bind:value={driveManualToken} placeholder="Pegar access token…" disabled={busy} />
-					</label>
-				{/if}
+				<details class="advanced-box">
+					<summary>Opciones avanzadas</summary>
+					<div class="advanced-body">
+						<label class="field">
+							<span>Google OAuth Client ID personalizado <small>(opcional)</small></span>
+							<input type="text" bind:value={driveClientId} placeholder="Dejá vacío para usar el Client ID incluido" disabled={busy} />
+						</label>
+						<label class="field">
+							<span>Token manual (OAuth Bearer)</span>
+							<input type="password" bind:value={driveManualToken} placeholder="Pegar access token…" disabled={busy} />
+						</label>
+					</div>
+				</details>
 
 				{#if errorMsg}
 					<p class="error" role="alert">{errorMsg}</p>
@@ -350,10 +351,7 @@
 
 				<div class="btn-row">
 					<button type="submit" class="primary-btn" disabled={busy}>
-						{busy ? 'Descargando y descifrando…' : '☁️ Abrir desde Drive'}
-					</button>
-					<button type="button" class="sec-btn" onclick={() => (showManualToken = !showManualToken)}>
-						{showManualToken ? 'Ocultar token' : 'Token manual'}
+						{busy ? 'Conectando y descifrando…' : '☁️ Conectar y abrir desde Drive'}
 					</button>
 				</div>
 			</form>
@@ -581,6 +579,27 @@
 		display: none;
 	}
 
+	.advanced-box {
+		border: 1px solid var(--border-subtle);
+		border-radius: 9px;
+		padding: 8px 10px;
+		background: var(--bg-surface);
+	}
+
+	.advanced-box summary {
+		cursor: pointer;
+		font-size: 0.8rem;
+		color: var(--fg-muted);
+		user-select: none;
+	}
+
+	.advanced-body {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		margin-top: 10px;
+	}
+
 	.btn-row {
 		display: flex;
 		gap: 8px;
@@ -601,16 +620,6 @@
 	.primary-btn:disabled {
 		opacity: 0.55;
 		cursor: not-allowed;
-	}
-
-	.sec-btn {
-		padding: 10px 12px;
-		border-radius: 10px;
-		border: 1px solid var(--border-subtle);
-		background: var(--bg-surface);
-		color: var(--fg-secondary);
-		font-size: 0.84rem;
-		cursor: pointer;
 	}
 
 	.error {

@@ -27,7 +27,6 @@
 	let linkFolder = $state('');
 	let linkClientId = $state('');
 	let linkManualToken = $state('');
-	let showManualToken = $state(false);
 	let linkPassword = $state('');
 	let linking = $state(false);
 	let linkError = $state<string | null>(null);
@@ -53,7 +52,7 @@
 		}
 		linking = true;
 		try {
-			const { vaultMeta, accessToken } = await syncManager.fetchRemoteVaultMetaFromGoogleDrive({
+			const { vaultMeta, session } = await syncManager.fetchRemoteVaultMetaFromGoogleDrive({
 				folderName: linkFolder.trim(),
 				space: linkSpace,
 				googleClientId: linkClientId.trim(),
@@ -78,7 +77,7 @@
 				folderName: linkFolder.trim(),
 				autoSync: true,
 			});
-			syncManager.setManualToken(entry.id, entry.name, accessToken);
+			await syncManager.attachLinkedSession(entry.id, entry.name, session);
 			await syncManager.syncNow(entry.id, entry.name, store);
 
 			linkPassword = '';
@@ -199,11 +198,6 @@
 						placeholder="Nombre de la pestaña (opcional)"
 						disabled={linking} />
 					<input
-						type="text"
-						bind:value={linkClientId}
-						placeholder="Google OAuth Client ID"
-						disabled={linking} />
-					<input
 						type="password"
 						bind:value={linkPassword}
 						placeholder="Clave maestra del contenedor"
@@ -211,14 +205,23 @@
 						disabled={linking} />
 				</div>
 
-				{#if showManualToken}
-					<input
-						type="password"
-						class="full-input"
-						bind:value={linkManualToken}
-						placeholder="O pegar OAuth Bearer Token manual…"
-						disabled={linking} />
-				{/if}
+				<details class="advanced-box">
+					<summary>Opciones avanzadas</summary>
+					<div class="advanced-body">
+						<input
+							type="text"
+							class="full-input"
+							bind:value={linkClientId}
+							placeholder="Google OAuth Client ID personalizado (opcional)"
+							disabled={linking} />
+						<input
+							type="password"
+							class="full-input"
+							bind:value={linkManualToken}
+							placeholder="O pegar OAuth Bearer Token manual…"
+							disabled={linking} />
+					</div>
+				</details>
 
 				{#if linkError}
 					<p class="error" role="alert">{linkError}</p>
@@ -226,13 +229,7 @@
 
 				<div class="link-actions">
 					<button type="submit" class="primary-btn" disabled={linking}>
-						{linking ? 'Abriendo y descargando…' : '☁️ Abrir desde Drive'}
-					</button>
-					<button
-						type="button"
-						class="sec-btn"
-						onclick={() => (showManualToken = !showManualToken)}>
-						{showManualToken ? 'Ocultar token' : 'Token manual'}
+						{linking ? 'Conectando y descargando…' : '☁️ Conectar y abrir desde Drive'}
 					</button>
 				</div>
 			</form>
@@ -405,14 +402,25 @@
 		cursor: wait;
 	}
 
-	.sec-btn {
-		padding: 8px 10px;
-		border-radius: 8px;
+	.advanced-box {
 		border: 1px solid var(--border-subtle);
+		border-radius: 8px;
+		padding: 7px 10px;
 		background: var(--bg-surface);
-		color: var(--fg-secondary);
-		font-size: 0.8rem;
+	}
+
+	.advanced-box summary {
 		cursor: pointer;
+		font-size: 0.78rem;
+		color: var(--fg-muted);
+		user-select: none;
+	}
+
+	.advanced-body {
+		display: flex;
+		flex-direction: column;
+		gap: 7px;
+		margin-top: 8px;
 	}
 
 	.error {
