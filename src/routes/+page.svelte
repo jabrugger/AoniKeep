@@ -13,6 +13,7 @@
 	import ProtectedGate from '../lib/components/ProtectedGate.svelte';
 	import SyncModal from '../lib/components/SyncModal.svelte';
 	import TreeSidebar from '../lib/components/TreeSidebar.svelte';
+	import UpdateDialog from '../lib/components/UpdateDialog.svelte';
 	import VaultLockScreen from '../lib/components/VaultLockScreen.svelte';
 	import WelcomeWizard from '../lib/components/WelcomeWizard.svelte';
 	import WysiwygEditor from '../lib/components/WysiwygEditor.svelte';
@@ -20,6 +21,7 @@
 	import { containers } from '../lib/stores/containers.svelte.js';
 	import { syncManager } from '../lib/stores/sync.svelte.js';
 	import { theme } from '../lib/stores/theme.svelte.js';
+	import { updateStore } from '../lib/stores/update.svelte.js';
 	import type { VaultStore } from '../lib/stores/vault.svelte.js';
 	import { getBreadcrumb } from '../lib/tree/treeUtils.js';
 	import type { AttachmentMeta, NodeMeta } from '../lib/types.js';
@@ -69,6 +71,7 @@
 
 	onMount(() => {
 		theme.init();
+		updateStore.init();
 		void containers.init();
 
 		if ('serviceWorker' in navigator && !('__TAURI_INTERNALS__' in window)) {
@@ -319,6 +322,16 @@
 							<button
 								type="button"
 								class="top-btn"
+								class:update-dot={updateStore.hasBadge}
+								title={updateStore.hasBadge
+									? `Nueva versión ${updateStore.latest} disponible`
+									: 'Buscar actualizaciones'}
+								onclick={() => void updateStore.openDialog()}>
+								{updateStore.hasBadge ? '⬆️ Nueva' : '⬆️'}
+							</button>
+							<button
+								type="button"
+								class="top-btn"
 								title={`Tema: ${theme.mode}`}
 								onclick={() => theme.cycle()}>
 								{themeIcon()}
@@ -441,6 +454,8 @@
 		<ContainerManagerModal onclose={() => (containerManagerOpen = false)} />
 	{/if}
 	{/if}
+
+	<UpdateDialog onbeforeexit={flushPendingSave} />
 </div>
 
 <style>
@@ -561,6 +576,13 @@
 
 	.top-btn:hover {
 		background: var(--bg-hover);
+	}
+
+	.top-btn.update-dot {
+		border-color: var(--accent);
+		color: var(--accent);
+		background: var(--bg-selected);
+		font-weight: 600;
 	}
 
 	.empty-editor {

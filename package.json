@@ -10,6 +10,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "checksums": "node scripts/checksums.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

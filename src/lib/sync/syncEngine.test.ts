@@ -729,7 +729,7 @@ describe('syncEngine (E2EE granular sync & conflict resolution)', () => {
 		expect((await dbA.getNodeBody(keyA, 's1'))?.content).toBe('edit-A');
 		expect((await dbB.getNodeBody(keyB, 's1'))?.content).toBe('edit-A');
 		const bMetas = await dbB.getAllNodeMeta(keyB);
-		const copy = bMetas.find((n) => n.title.includes('Conflicto'));
+		const copy = bMetas.find((n) => n.parentId !== null && n.title.includes('Conflicto'));
 		expect(copy).toBeDefined();
 		expect((await dbB.getNodeBody(keyB, copy!.id))?.content).toBe('edit-B');
 	});
