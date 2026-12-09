@@ -230,7 +230,7 @@
 		<div class="modal-body">
 			{#if tab === 'export'}
 				<section class="section">
-					<h3>Backup completo del contenedor (.aonikeep)</h3>
+					<h3>Backup portable de notas y adjuntos (.aonikeep)</h3>
 					<label class="checkbox-row">
 						<input type="checkbox" bind:checked={backupEncrypted} />
 						<span>Cifrar archivo con contraseña (AES-256-GCM)</span>

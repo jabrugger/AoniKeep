@@ -149,15 +149,33 @@ export async function syncVault(
 
 	const allNodeIds = new Set<string>([...localMetaMap.keys(), ...remoteNodeFiles.keys()]);
 
-	const pushLocalNode = async (id: string, forceRev?: number): Promise<void> => {
+	const pushLocalNode = async (
+		id: string,
+		forceRev?: number,
+		expectedRemoteWriteId?: string | null,
+	): Promise<'pushed' | 'remote-changed'> => {
 		const metaRec = await db.getRawNodeMetaRecord(id);
-		if (!metaRec) return;
+		if (!metaRec) return 'pushed';
 		const bodyRec = metaRec.purged ? undefined : await db.getRawNodeBodyRecord(id);
 		const snapshotMetaIv = metaRec.envelope.iv;
 		const snapshotBodyIv = bodyRec?.envelope.iv ?? null;
 
 		const metaObj = await decryptJson<NodeMeta>(key, metaRec.envelope);
 		const bodyObj = bodyRec ? await decryptJson<NodeBody>(key, bodyRec.envelope) : null;
+
+		const path = nodePath(id);
+
+		// Pre-write remote check: prevent two devices from silently overwriting each other with the same rev!
+		if (expectedRemoteWriteId !== undefined) {
+			const currentRemoteRaw = await adapter.getText(path);
+			const currentRemote = currentRemoteRaw
+				? (JSON.parse(currentRemoteRaw) as RemoteNodeBundle)
+				: null;
+			const actualWriteId = currentRemote?.writeId ?? (currentRemote ? `rev:${currentRemote.rev}` : null);
+			if (actualWriteId !== expectedRemoteWriteId) {
+				return 'remote-changed';
+			}
+		}
 
 		const minNextRev = (syncedNodeRevs[id] ?? 0) + 1;
 		const effectiveRev = forceRev ?? Math.max(metaObj.rev, bodyObj?.rev ?? 0, minNextRev);
@@ -171,13 +189,13 @@ export async function syncVault(
 			version: 1,
 			id,
 			rev: effectiveRev,
+			writeId: globalThis.crypto.randomUUID(),
 			updatedAt: Math.max(metaRec.updatedAt, bodyRec?.updatedAt ?? 0),
 			deleted: metaRec.deleted,
 			purged: Boolean(metaRec.purged),
 			metaEnvelope,
 			bodyEnvelope: metaRec.purged ? null : (bodyRec?.envelope ?? null),
 		};
-		const path = nodePath(id);
 		await adapter.putText(path, JSON.stringify(bundle));
 		// Invalidate old cached etag since we just wrote a new remote version
 		delete syncedFileEtags[path];
@@ -197,6 +215,7 @@ export async function syncVault(
 
 		syncedNodeRevs[id] = effectiveRev;
 		summary.pushedNodes++;
+		return 'pushed';
 	};
 
 	const pullRemoteNode = async (bundle: RemoteNodeBundle, remoteEtag?: string): Promise<void> => {
@@ -254,7 +273,6 @@ export async function syncVault(
 	): Promise<void> => {
 		const conflictsRoot = await ensureConflictsRoot(db, key);
 		const conflictCopyId = globalThis.crypto.randomUUID();
-		const rescuedAttIds: string[] = [];
 		const rescuedAttIdMap = new Map<string, string>();
 
 		// When rescuing a locally edited node whose original was purged remotely,
@@ -268,7 +286,6 @@ export async function syncVault(
 					if (dec) {
 						const clonedMeta = { ...dec.meta, id: newAttId, nodeId: conflictCopyId };
 						await db.saveAttachment(key, clonedMeta, dec.bytes, true);
-						rescuedAttIds.push(newAttId);
 						rescuedAttIdMap.set(attRec.id, newAttId);
 					}
 				}
@@ -283,12 +300,34 @@ export async function syncVault(
 			);
 		}
 
+		let copyAttachmentIds: string[];
+		if (rescueLocalAttachmentsFromNodeId) {
+			const ordered: string[] = [];
+			const seen = new Set<string>();
+			for (const oldId of loserMeta.attachmentIds ?? []) {
+				const mapped = rescuedAttIdMap.get(oldId);
+				if (mapped && !seen.has(mapped)) {
+					ordered.push(mapped);
+					seen.add(mapped);
+				}
+			}
+			for (const mapped of rescuedAttIdMap.values()) {
+				if (!seen.has(mapped)) {
+					ordered.push(mapped);
+					seen.add(mapped);
+				}
+			}
+			copyAttachmentIds = ordered;
+		} else {
+			copyAttachmentIds = loserMeta.attachmentIds;
+		}
+
 		const conflictCopyMeta: NodeMeta = {
 			...loserMeta,
 			id: conflictCopyId,
 			parentId: conflictsRoot.id,
 			title: `${loserMeta.title || 'Sin título'} (${suffixLabel})`,
-			attachmentIds: rescuedAttIds.length > 0 ? rescuedAttIds : loserMeta.attachmentIds,
+			attachmentIds: copyAttachmentIds,
 			deletedAt: null,
 			updatedAt: summary.timestamp,
 			rev: 1,
@@ -399,8 +438,13 @@ export async function syncVault(
 				continue;
 			}
 			if (localDirty && !remoteChanged) {
-				await pushLocalNode(id);
-				continue;
+				const expectedWriteId = remoteBundle.writeId ?? `rev:${remoteBundle.rev}`;
+				const outcome = await pushLocalNode(id, undefined, expectedWriteId);
+				if (outcome === 'pushed') continue;
+				// Another device pushed concurrently before our write! Re-read remote and resolve as conflict below.
+				const freshRaw = await adapter.getText(path);
+				if (!freshRaw) continue;
+				Object.assign(remoteBundle, JSON.parse(freshRaw) as RemoteNodeBundle);
 			}
 			if (!localDirty && remoteChanged) {
 				await pullRemoteNode(remoteBundle, remoteFile.etag);

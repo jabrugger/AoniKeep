@@ -26,6 +26,7 @@ export interface RemoteNodeBundle {
 	version: 1;
 	id: string;
 	rev: number;
+	writeId?: string;
 	updatedAt: number;
 	deleted: boolean;
 	purged?: boolean;

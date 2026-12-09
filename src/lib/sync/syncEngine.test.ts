@@ -622,23 +622,41 @@ describe('syncEngine (E2EE granular sync & conflict resolution)', () => {
 		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
 		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
 
-		// Original x1 and attX are purged, AND every rescued link points to the EXACT matching attachment!
+		// Original x1 and attX are purged, AND every rescued link points to the EXACT matching attachment in B!
 		expect(await dbB.getAttachment(keyB, 'attX')).toBeNull();
 		const bMetas = await dbB.getAllNodeMeta(keyB);
 		expect(bMetas.some((n) => n.id === 'x1')).toBe(false);
 		const conflictCopy = bMetas.find((n) => n.title.includes('Editada tras eliminación'))!;
 		expect(conflictCopy).toBeDefined();
 
-		const rescuedBody = (await dbB.getNodeBody(keyB, conflictCopy.id))!.content;
-		for (const spec of newAttSpecs) {
-			const match = new RegExp(`!\\[${spec.name.replace('.', '\\.')}\\]\\(aonikeep://attachment/([^)]+)\\)`).exec(
-				rescuedBody,
-			);
-			expect(match).not.toBeNull();
-			const linkedAtt = await dbB.getAttachment(keyB, match![1]);
-			expect(linkedAtt?.meta.name).toBe(spec.name);
-			expect(linkedAtt?.bytes[0]).toBe(spec.byte);
+		// Verify attachmentIds order matches insertion order and contains no purged IDs
+		const oldIds = new Set(['attX', ...newAttSpecs.map((s) => s.id)]);
+		for (const aid of conflictCopy.attachmentIds) {
+			expect(oldIds.has(aid)).toBe(false);
 		}
+		const bAttNamesInOrder = await Promise.all(
+			conflictCopy.attachmentIds.map(async (aid) => (await dbB.getAttachment(keyB, aid))?.meta.name),
+		);
+		expect(bAttNamesInOrder).toEqual(['x.png', 'uno.png', 'dos.png', 'tres.png', 'cuatro.png']);
+
+		const verifyRescuedLinks = async (targetDb: VaultDb, targetKey: CryptoKey) => {
+			const body = (await targetDb.getNodeBody(targetKey, conflictCopy.id))!.content;
+			for (const spec of newAttSpecs) {
+				const match = new RegExp(
+					`!\\[${spec.name.replace('.', '\\.')}\\]\\(aonikeep://attachment/([^)]+)\\)`,
+				).exec(body);
+				expect(match).not.toBeNull();
+				const linkedAtt = await targetDb.getAttachment(targetKey, match![1]);
+				expect(linkedAtt?.meta.name).toBe(spec.name);
+				expect(linkedAtt?.bytes[0]).toBe(spec.byte);
+			}
+		};
+
+		await verifyRescuedLinks(dbB, keyB);
+
+		// Sync A again and verify A also receives the exact conflict copy & matching attachments!
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+		await verifyRescuedLinks(dbA, keyA);
 	});
 
 	it('migrates legacy saved syncConfig without googleDriveSpace to visible drive folder', () => {
@@ -649,5 +667,70 @@ describe('syncEngine (E2EE granular sync & conflict resolution)', () => {
 		);
 		const cfg = loadContainerSyncConfig(cid, 'Personal');
 		expect(cfg.googleDriveSpace).toBe('drive');
+	});
+
+	it('detects simultaneous same-rev pushes from two devices and creates a Conflictos copy instead of overwriting', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`sim-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`sim-b-${crypto.randomUUID()}`);
+		const { meta, key: keyA } = await createVaultMeta('sim-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'sim-pass');
+
+		const now = Date.now();
+		await dbA.saveNodeMeta(
+			keyA,
+			{
+				id: 's1',
+				parentId: null,
+				order: 0,
+				title: 'Simultánea',
+				icon: null,
+				color: null,
+				isReadOnly: false,
+				isProtected: false,
+				attachmentIds: [],
+				createdAt: now,
+				updatedAt: now,
+				deletedAt: null,
+				rev: 1,
+			},
+			true,
+		);
+		await dbA.saveNodeBody(keyA, { id: 's1', content: 'v1', updatedAt: now, rev: 1 }, true);
+
+		let sA = await syncVault(dbA, keyA, remote, {});
+		let sB = await syncVault(dbB, keyB, remote, {});
+
+		// Both A and B edit s1 offline
+		await dbA.saveNodeBody(keyA, { id: 's1', content: 'edit-A', updatedAt: now + 3000, rev: 2 }, true);
+		await dbB.saveNodeBody(keyB, { id: 's1', content: 'edit-B', updatedAt: now + 1000, rev: 2 }, true);
+
+		// Intercept A's first read of nodes/s1.enc: right after A reads rev 1, B sneaks in and pushes rev 2!
+		const origGetText = remote.getText.bind(remote);
+		let sneaked = false;
+		remote.getText = async (path: string) => {
+			const res = await origGetText(path);
+			if (path === 'nodes/s1.enc' && !sneaked) {
+				sneaked = true;
+				remote.getText = origGetText;
+				sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs);
+			}
+			return res;
+		};
+
+		// A finishes syncing -> pre-write check detects B's writeId, creates Conflictos copy, and pushes rev 3!
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs);
+		expect(sA.summary.conflicts).toBe(1);
+
+		// B syncs again -> both converge on edit-A with edit-B preserved in Conflictos!
+		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs);
+		expect((await dbA.getNodeBody(keyA, 's1'))?.content).toBe('edit-A');
+		expect((await dbB.getNodeBody(keyB, 's1'))?.content).toBe('edit-A');
+		const bMetas = await dbB.getAllNodeMeta(keyB);
+		const copy = bMetas.find((n) => n.title.includes('Conflicto'));
+		expect(copy).toBeDefined();
+		expect((await dbB.getNodeBody(keyB, copy!.id))?.content).toBe('edit-B');
 	});
 });
