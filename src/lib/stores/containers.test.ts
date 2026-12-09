@@ -87,4 +87,22 @@ describe('ContainersStore (multi-vault tabs)', () => {
 		expect(store.status).toBe('unlocked');
 		expect(store.vaultMeta?.vaultId).toBe(remoteMeta.vaultId);
 	});
+
+	it('auto-cleans an uninitialized legacy default tab so WelcomeWizard is shown', async () => {
+		localStorage.setItem(
+			'aonikeep-containers-v1',
+			JSON.stringify({
+				containers: [
+					{ id: 'default', name: 'Personal', icon: '🌲', dbName: 'aonikeep-vault', createdAt: 1 },
+				],
+				openTabIds: ['default'],
+				activeId: 'default',
+			}),
+		);
+		const prefix = `clean-${crypto.randomUUID()}-`;
+		const manager = new ContainersStore((dbName) => new VaultDb(prefix + dbName));
+		await manager.init();
+		expect(manager.ready).toBe(true);
+		expect(manager.containers).toHaveLength(0);
+	});
 });

@@ -128,6 +128,23 @@ export class ContainersStore {
 		if (this.activeId) {
 			await this.ensureInitialized(this.activeId);
 		}
+
+		// Auto-clean an orphaned uninitialized default 'Personal' tab left by an earlier pre-wizard version
+		// so the user lands directly on the WelcomeWizard instead of an empty password form.
+		if (
+			this.containers.length === 1 &&
+			this.containers[0].id === 'default' &&
+			this.activeVault?.status === 'uninitialized'
+		) {
+			this.storeMap.clear();
+			this.initializedIds.clear();
+			this.storeVersion++;
+			this.containers = [];
+			this.openTabIds = [];
+			this.activeId = null;
+			this.persist();
+		}
+
 		this.ready = true;
 	}
 
