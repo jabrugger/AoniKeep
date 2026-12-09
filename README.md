@@ -28,4 +28,6 @@ npm run tauri dev # App de escritorio Windows (Tauri v2)
   - **Carpeta local / Syncthing** (Windows/Tauri)
 - **Endurecimiento de escritorio (Tauri)**: flujo OAuth nativo en navegador externo (loopback) y CSP estricta en `tauri.conf.json`.
 - **Cambio de clave maestra / rotación de llaves** por contenedor.
+- **Notificaciones Web con app cerrada (pendiente)**: cron / micro-backend opcional para enviar avisos genéricos por mail (sin contenido en texto plano, preservando E2EE) cuando la versión Web está cerrada.
+- **Integración opcional con Google Calendar externo (pendiente)**: evaluar sincronización con cuenta externa de Google Calendar además del calendario interno E2EE.
 

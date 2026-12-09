@@ -92,6 +92,8 @@
 		}
 
 		busy = true;
+		let pendingAccessToken: string | null = null;
+		let attached = false;
 		try {
 			const { vaultMeta, session } = await syncManager.fetchRemoteVaultMetaFromGoogleDrive({
 				folderName: driveFolder.trim(),
@@ -99,6 +101,7 @@
 				googleClientId: driveClientId.trim(),
 				manualToken: driveManualToken.trim() || undefined,
 			});
+			pendingAccessToken = session.accessToken;
 			await verifyAndUnlockVault(vaultMeta, drivePassword);
 
 			const name = driveTabName.trim() || driveFolder.trim().replace(/^AoniKeep\s*-\s*/i, '');
@@ -116,12 +119,16 @@
 				folderName: driveFolder.trim(),
 				autoSync: true,
 			});
-			await syncManager.attachLinkedSession(entry.id, entry.name, session);
+			await syncManager.attachLinkedSession(entry.id, entry.name, session, store);
+			attached = true;
 			await syncManager.syncNow(entry.id, entry.name, store);
 
 			drivePassword = '';
 			driveManualToken = '';
 		} catch (err) {
+			if (!attached && pendingAccessToken) {
+				await syncManager.cleanupPendingLinkSession(pendingAccessToken);
+			}
 			errorMsg = err instanceof Error ? err.message : 'No se pudo abrir desde Google Drive.';
 		} finally {
 			busy = false;

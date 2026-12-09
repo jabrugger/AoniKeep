@@ -2,8 +2,10 @@ import {
 	connectGoogleDriveOAuth,
 	disconnectGoogleDriveOAuth,
 	hasStoredGoogleDriveSession,
+	isTauriDesktop,
 	moveStoredGoogleDriveSession,
 	refreshGoogleDriveOAuth,
+	revokeGoogleAccessToken,
 	type OAuthTokenResult,
 } from '../sync/googleAuth.js';
 import { GoogleDriveAdapter } from '../sync/googleDriveAdapter.js';
@@ -14,7 +16,7 @@ import type { VaultStore } from './vault.svelte.js';
 
 const PENDING_LINK_CONTAINER_ID = '__pending_link__';
 
-class SyncManager {
+export class SyncManager {
 	statusByContainer = $state<Record<string, SyncStatus>>({});
 	summaryByContainer = $state<Record<string, SyncSummary | null>>({});
 	errorByContainer = $state<Record<string, string | null>>({});
@@ -104,18 +106,79 @@ class SyncManager {
 		return this.statusByContainer[containerId] ?? 'idle';
 	}
 
+	private assertContainerUnlocked(containerId: string, vault: VaultStore | null | undefined): void {
+		if (!vault || vault.status !== 'unlocked') {
+			this.suspendSession(containerId);
+			throw new Error('Desbloqueá el contenedor para usar el enlace con Google Drive.');
+		}
+	}
+
+	/**
+	 * Suspends any active in-memory Google Drive session for a container when it locks or closes.
+	 * On Web, also revokes the ephemeral access token so it cannot be reused while locked.
+	 * On Desktop, detaches the refresher and wipes the in-memory access token while keeping the
+	 * OS keyring refresh token sealed until the user unlocks this container again.
+	 */
+	suspendSession(containerId: string): void {
+		if (!containerId) return;
+		const adapter = this.adapters.get(containerId);
+		const currentToken = adapter?.getAccessToken() ?? null;
+		adapter?.setTokenRefresher(null);
+		adapter?.setAccessToken(null, null);
+		if (this.connectedByContainer[containerId]) {
+			this.connectedByContainer = { ...this.connectedByContainer, [containerId]: false };
+		}
+		if (this.statusByContainer[containerId] && this.statusByContainer[containerId] !== 'idle') {
+			this.statusByContainer = { ...this.statusByContainer, [containerId]: 'idle' };
+		}
+		this.restoredChecked.delete(containerId);
+		if (!isTauriDesktop() && currentToken) {
+			void revokeGoogleAccessToken(currentToken);
+		}
+	}
+
+	suspendAllSessions(): void {
+		const ids = new Set<string>([
+			...this.adapters.keys(),
+			...Object.keys(this.connectedByContainer),
+		]);
+		for (const id of ids) {
+			this.suspendSession(id);
+		}
+	}
+
+	/**
+	 * Cleans up a temporary OAuth session started while linking a remote container
+	 * if verification or unlocking failed.
+	 */
+	async cleanupPendingLinkSession(accessToken?: string | null): Promise<void> {
+		await disconnectGoogleDriveOAuth(PENDING_LINK_CONTAINER_ID, accessToken ?? null).catch(
+			() => {},
+		);
+	}
+
 	/**
 	 * On Desktop (Tauri), checks Windows Credential Manager for a saved refresh token
-	 * so previously linked containers remain connected across restarts.
+	 * ONLY when the container is unlocked so a locked container never exposes or uses its Google link.
 	 */
-	async restoreSession(containerId: string, containerName: string): Promise<boolean> {
-		if (!containerId) return false;
+	async restoreSession(
+		containerId: string,
+		containerName: string,
+		vault: VaultStore | null | undefined,
+	): Promise<boolean> {
+		if (!containerId || !vault || vault.status !== 'unlocked') {
+			if (containerId) this.suspendSession(containerId);
+			return false;
+		}
 		if (this.connectedByContainer[containerId]) return true;
 		if (this.restoredChecked.has(containerId)) return false;
 		this.restoredChecked.add(containerId);
 
 		const hasSession = await hasStoredGoogleDriveSession(containerId);
-		if (!hasSession) return false;
+		if (!hasSession || vault.status !== 'unlocked') {
+			if (vault.status !== 'unlocked') this.suspendSession(containerId);
+			return false;
+		}
 
 		const cfg = this.getConfig(containerId, containerName);
 		const adapter = this.getOrCreateAdapter(containerId, containerName);
@@ -127,7 +190,12 @@ class SyncManager {
 		return true;
 	}
 
-	async connectGoogleDrive(containerId: string, containerName: string): Promise<void> {
+	async connectGoogleDrive(
+		containerId: string,
+		containerName: string,
+		vault: VaultStore | null | undefined,
+	): Promise<void> {
+		this.assertContainerUnlocked(containerId, vault);
 		this.errorByContainer = { ...this.errorByContainer, [containerId]: null };
 		this.sessionExpiredByContainer = { ...this.sessionExpiredByContainer, [containerId]: false };
 		const cfg = this.getConfig(containerId, containerName);
@@ -136,6 +204,13 @@ class SyncManager {
 			space: cfg.googleDriveSpace,
 			overrideClientId: cfg.googleClientId,
 		});
+		if (!vault || vault.status !== 'unlocked') {
+			if (!isTauriDesktop()) {
+				void revokeGoogleAccessToken(tokenRes.accessToken);
+			}
+			this.suspendSession(containerId);
+			throw new Error('El contenedor se bloqueó durante la conexión con Google Drive.');
+		}
 		const adapter = this.getOrCreateAdapter(containerId, containerName);
 		adapter.setFolderName(cfg.folderName);
 		adapter.setSpace(cfg.googleDriveSpace);
@@ -148,7 +223,13 @@ class SyncManager {
 		this.connectedByContainer = { ...this.connectedByContainer, [containerId]: true };
 	}
 
-	setManualToken(containerId: string, containerName: string, token: string): void {
+	setManualToken(
+		containerId: string,
+		containerName: string,
+		token: string,
+		vault: VaultStore | null | undefined,
+	): void {
+		this.assertContainerUnlocked(containerId, vault);
 		const trimmed = token.trim();
 		const adapter = this.getOrCreateAdapter(containerId, containerName);
 		const cfg = this.getConfig(containerId, containerName);
@@ -165,7 +246,12 @@ class SyncManager {
 		containerId: string,
 		containerName: string,
 		session: OAuthTokenResult,
+		vault: VaultStore | null | undefined,
 	): Promise<void> {
+		if (!vault || vault.status !== 'unlocked') {
+			await this.cleanupPendingLinkSession(session.accessToken);
+			throw new Error('Desbloqueá el contenedor antes de vincular la sesión de Google Drive.');
+		}
 		const adapter = this.getOrCreateAdapter(containerId, containerName);
 		const cfg = this.getConfig(containerId, containerName);
 		adapter.setFolderName(cfg.folderName);
@@ -244,12 +330,13 @@ class SyncManager {
 		containerName: string,
 		vault: VaultStore,
 	): Promise<SyncSummary | null> {
+		this.assertContainerUnlocked(containerId, vault);
 		if (!this.online) {
 			this.statusByContainer = { ...this.statusByContainer, [containerId]: 'offline' };
 			return null;
 		}
 		if (!this.isConnected(containerId)) {
-			await this.restoreSession(containerId, containerName);
+			await this.restoreSession(containerId, containerName, vault);
 		}
 		const adapter = this.adapters.get(containerId);
 		if (!adapter || !adapter.isConnected()) {

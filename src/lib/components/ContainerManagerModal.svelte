@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { verifyAndUnlockVault } from '../crypto/vaultCrypto.js';
 	import { containers, type ContainerEntry } from '../stores/containers.svelte.js';
+	import { reminderManager } from '../stores/reminders.svelte.js';
 	import { syncManager } from '../stores/sync.svelte.js';
 	import type { GoogleDriveSpace } from '../sync/types.js';
 
@@ -51,6 +52,8 @@
 			return;
 		}
 		linking = true;
+		let pendingAccessToken: string | null = null;
+		let attached = false;
 		try {
 			const { vaultMeta, session } = await syncManager.fetchRemoteVaultMetaFromGoogleDrive({
 				folderName: linkFolder.trim(),
@@ -58,6 +61,7 @@
 				googleClientId: linkClientId.trim(),
 				manualToken: linkManualToken.trim() || undefined,
 			});
+			pendingAccessToken = session.accessToken;
 
 			// Verify master password before creating the local container
 			await verifyAndUnlockVault(vaultMeta, linkPassword);
@@ -77,13 +81,17 @@
 				folderName: linkFolder.trim(),
 				autoSync: true,
 			});
-			await syncManager.attachLinkedSession(entry.id, entry.name, session);
+			await syncManager.attachLinkedSession(entry.id, entry.name, session, store);
+			attached = true;
 			await syncManager.syncNow(entry.id, entry.name, store);
 
 			linkPassword = '';
 			linkManualToken = '';
 			onclose();
 		} catch (err) {
+			if (!attached && pendingAccessToken) {
+				await syncManager.cleanupPendingLinkSession(pendingAccessToken);
+			}
 			linkError = err instanceof Error ? err.message : 'No se pudo vincular el contenedor.';
 		} finally {
 			linking = false;
@@ -111,6 +119,8 @@
 			`¿Eliminar permanentemente el contenedor "${entry.name}" y TODAS sus notas cifradas locales?`,
 		);
 		if (ok) {
+			await syncManager.disconnect(entry.id).catch(() => {});
+			reminderManager.clearContainer(entry.id);
 			await containers.deleteContainer(entry.id);
 		}
 	}

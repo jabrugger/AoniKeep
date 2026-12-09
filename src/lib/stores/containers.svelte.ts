@@ -28,6 +28,7 @@ export class ContainersStore {
 	private storeMap = new Map<string, VaultStore>();
 	private initializedIds = new Set<string>();
 	private dbFactory: (dbName: string) => VaultDb;
+	private lockListeners = new Set<(containerId: string) => void>();
 
 	openTabs = $derived<ContainerEntry[]>(
 		this.openTabIds
@@ -61,10 +62,26 @@ export class ContainersStore {
 		localStorage.setItem(REGISTRY_KEY, JSON.stringify(payload));
 	}
 
+	onContainerLock(listener: (containerId: string) => void): () => void {
+		this.lockListeners.add(listener);
+		return () => {
+			this.lockListeners.delete(listener);
+		};
+	}
+
 	private getOrCreateStore(entry: ContainerEntry): VaultStore {
 		let store = this.storeMap.get(entry.id);
 		if (!store) {
 			store = new VaultStore(this.dbFactory(entry.dbName));
+			store.onLock(() => {
+				for (const listener of this.lockListeners) {
+					try {
+						listener(entry.id);
+					} catch {
+						// Ignore listener errors during lock cleanup
+					}
+				}
+			});
 			this.storeMap.set(entry.id, store);
 			this.storeVersion++;
 		}

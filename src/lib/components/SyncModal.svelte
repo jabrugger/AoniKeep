@@ -20,8 +20,13 @@
 	const desktopMode = isTauriDesktop();
 
 	$effect(() => {
+		if (vault.status !== 'unlocked') {
+			syncManager.suspendSession(containerId);
+			onclose();
+			return;
+		}
 		cfg = syncManager.getConfig(containerId, containerName);
-		void syncManager.restoreSession(containerId, containerName);
+		void syncManager.restoreSession(containerId, containerName, vault);
 	});
 
 	const connected = $derived(syncManager.isConnected(containerId));
@@ -44,7 +49,7 @@
 		saveFields();
 		busy = true;
 		try {
-			await syncManager.connectGoogleDrive(containerId, containerName);
+			await syncManager.connectGoogleDrive(containerId, containerName, vault);
 		} catch (err) {
 			localError = err instanceof Error ? err.message : 'No se pudo conectar con Google Drive.';
 		} finally {
@@ -55,8 +60,12 @@
 	function handleApplyManualToken() {
 		localError = null;
 		saveFields();
-		syncManager.setManualToken(containerId, containerName, manualToken);
-		manualToken = '';
+		try {
+			syncManager.setManualToken(containerId, containerName, manualToken, vault);
+			manualToken = '';
+		} catch (err) {
+			localError = err instanceof Error ? err.message : 'No se pudo aplicar el token.';
+		}
 	}
 
 	async function handleDisconnect() {

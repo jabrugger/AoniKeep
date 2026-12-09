@@ -2,10 +2,12 @@ import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import { decryptBytes, decryptJson, encryptBytes, encryptJson } from '../crypto/vaultCrypto.js';
 import type {
 	AttachmentMeta,
+	CalendarItem,
 	NodeBody,
 	NodeMeta,
 	NodeRevision,
 	StoredAttachmentRecord,
+	StoredCalendarItemRecord,
 	StoredNodeBodyRecord,
 	StoredNodeMetaRecord,
 	StoredNodeRevisionRecord,
@@ -36,9 +38,14 @@ interface AoniKeepSchema extends DBSchema {
 		value: StoredNodeRevisionRecord;
 		indexes: { 'by-node': string; 'by-created': number };
 	};
+	calendar_items: {
+		key: string;
+		value: StoredCalendarItemRecord;
+		indexes: { 'by-dirty': number };
+	};
 }
 
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const VAULT_META_KEY = 'default';
 
 export class VaultDb {
@@ -65,6 +72,10 @@ export class VaultDb {
 					const store = db.createObjectStore('node_revisions', { keyPath: 'id' });
 					store.createIndex('by-node', 'nodeId');
 					store.createIndex('by-created', 'createdAt');
+				}
+				if (!db.objectStoreNames.contains('calendar_items')) {
+					const store = db.createObjectStore('calendar_items', { keyPath: 'id' });
+					store.createIndex('by-dirty', 'dirty');
 				}
 			},
 		});
@@ -332,10 +343,59 @@ export class VaultDb {
 		await Promise.all([...ops, tx.done]);
 	}
 
+	async getAllCalendarItems(key: CryptoKey): Promise<CalendarItem[]> {
+		const db = await this.dbPromise;
+		const records = await db.getAll('calendar_items');
+		const settled = await Promise.allSettled(
+			records.map((rec) => decryptJson<CalendarItem>(key, rec.envelope)),
+		);
+		const decrypted: CalendarItem[] = [];
+		for (let i = 0; i < settled.length; i++) {
+			const item = settled[i];
+			if (item.status === 'fulfilled') {
+				decrypted.push(item.value);
+			} else {
+				console.warn(`[AoniKeep] Evento de calendario corrupto omitido: ${records[i].id}`);
+			}
+		}
+		return decrypted;
+	}
+
+	async saveCalendarItem(key: CryptoKey, item: CalendarItem, dirty = true): Promise<void> {
+		const envelope = await encryptJson(key, item);
+		const record: StoredCalendarItemRecord = {
+			id: item.id,
+			envelope,
+			updatedAt: item.updatedAt,
+			dirty,
+			deleted: item.deletedAt !== null,
+		};
+		const db = await this.dbPromise;
+		await db.put('calendar_items', record);
+	}
+
+	async getAllRawCalendarRecords(): Promise<StoredCalendarItemRecord[]> {
+		const db = await this.dbPromise;
+		return db.getAll('calendar_items');
+	}
+
+	async putRawCalendarRecord(record: StoredCalendarItemRecord): Promise<void> {
+		const db = await this.dbPromise;
+		await db.put('calendar_items', record);
+	}
+
+	async markCalendarClean(id: string): Promise<void> {
+		const db = await this.dbPromise;
+		const rec = await db.get('calendar_items', id);
+		if (rec && rec.dirty) {
+			await db.put('calendar_items', { ...rec, dirty: false });
+		}
+	}
+
 	async clearAll(): Promise<void> {
 		const db = await this.dbPromise;
 		const tx = db.transaction(
-			['vault_meta', 'node_meta', 'node_body', 'attachments', 'node_revisions'],
+			['vault_meta', 'node_meta', 'node_body', 'attachments', 'node_revisions', 'calendar_items'],
 			'readwrite',
 		);
 		await Promise.all([
@@ -344,6 +404,7 @@ export class VaultDb {
 			tx.objectStore('node_body').clear(),
 			tx.objectStore('attachments').clear(),
 			tx.objectStore('node_revisions').clear(),
+			tx.objectStore('calendar_items').clear(),
 			tx.done,
 		]);
 	}

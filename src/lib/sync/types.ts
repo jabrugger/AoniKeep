@@ -48,12 +48,26 @@ export interface RemoteAttachmentBundle {
 	ct: string; // base64 AES-256-GCM ciphertext
 }
 
+/**
+ * Encrypted calendar event/task bundle stored as `calendar/<itemId>.enc`.
+ */
+export interface RemoteCalendarBundle {
+	version: 1;
+	id: string;
+	rev: number;
+	updatedAt: number;
+	deleted: boolean;
+	envelope: EncryptedEnvelope;
+}
+
 export interface SyncSummary {
 	pushedNodes: number;
 	pulledNodes: number;
 	conflicts: number;
 	pushedBlobs: number;
 	pulledBlobs: number;
+	pushedCalendar?: number;
+	pulledCalendar?: number;
 	timestamp: number;
 }
 

@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import '../app.css';
 	import AttachmentsStrip from '../lib/components/AttachmentsStrip.svelte';
+	import CalendarView from '../lib/components/CalendarView.svelte';
 	import ContainerHistoryModal from '../lib/components/ContainerHistoryModal.svelte';
 	import ContainerManagerModal from '../lib/components/ContainerManagerModal.svelte';
 	import ContainerTabBar from '../lib/components/ContainerTabBar.svelte';
@@ -9,6 +10,7 @@
 	import NodeHistoryModal from '../lib/components/NodeHistoryModal.svelte';
 	import NodeLinkModal from '../lib/components/NodeLinkModal.svelte';
 	import NodePropertiesBar from '../lib/components/NodePropertiesBar.svelte';
+	import NotificationsModal from '../lib/components/NotificationsModal.svelte';
 	import PortabilityModal from '../lib/components/PortabilityModal.svelte';
 	import ProtectedGate from '../lib/components/ProtectedGate.svelte';
 	import SyncModal from '../lib/components/SyncModal.svelte';
@@ -19,6 +21,7 @@
 	import WysiwygEditor from '../lib/components/WysiwygEditor.svelte';
 	import type { GlobalSearchHit } from '../lib/search/globalSearch.js';
 	import { containers } from '../lib/stores/containers.svelte.js';
+	import { reminderManager } from '../lib/stores/reminders.svelte.js';
 	import { syncManager } from '../lib/stores/sync.svelte.js';
 	import { theme } from '../lib/stores/theme.svelte.js';
 	import { updateStore } from '../lib/stores/update.svelte.js';
@@ -33,6 +36,8 @@
 	let containerHistoryOpen = $state(false);
 	let syncModalOpen = $state(false);
 	let portabilityOpen = $state(false);
+	let notificationsOpen = $state(false);
+	let activeView = $state<'notes' | 'calendar'>('notes');
 	let saveTimer: ReturnType<typeof setTimeout> | null = null;
 	let titleTimer: ReturnType<typeof setTimeout> | null = null;
 	let pendingSave: { store: VaultStore; id: string; content: string } | null = null;
@@ -60,8 +65,12 @@
 	});
 
 	$effect(() => {
-		if (activeContainer) {
-			void syncManager.restoreSession(activeContainer.id, activeContainer.name);
+		if (activeContainer && activeVault?.status === 'unlocked') {
+			void syncManager.restoreSession(activeContainer.id, activeContainer.name, activeVault);
+			reminderManager.syncContainerSchedule(activeContainer.id, activeVault.calendarItems);
+		} else if (activeContainer) {
+			syncManager.suspendSession(activeContainer.id);
+			syncModalOpen = false;
 		}
 	});
 
@@ -117,6 +126,19 @@
 			await syncManager.syncNow(c.id, c.name, v).catch(() => {});
 		};
 
+		const cleanupReminders = reminderManager.init((containerId, itemId) => {
+			const store = containers.getStore(containerId);
+			if (!store || store.status !== 'unlocked') return null;
+			return store.calendarItems.find((i) => i.id === itemId && i.deletedAt === null) ?? null;
+		});
+
+		const cleanupLock = containers.onContainerLock((id) => {
+			syncManager.suspendSession(id);
+			if (containers.activeId === id) {
+				syncModalOpen = false;
+			}
+		});
+
 		const cleanupNet = syncManager.initNetworkListeners(() => {
 			void runAutoSyncIfDue(true);
 		});
@@ -126,6 +148,7 @@
 
 		const onPageHide = () => {
 			void flushPendingSave();
+			syncManager.suspendAllSessions();
 		};
 		window.addEventListener('pagehide', onPageHide);
 		window.addEventListener('beforeunload', onPageHide);
@@ -154,7 +177,10 @@
 			window.removeEventListener('pagehide', onPageHide);
 			window.removeEventListener('beforeunload', onPageHide);
 			clearInterval(autoSyncTimer);
+			cleanupReminders();
+			cleanupLock();
 			cleanupNet();
+			syncManager.suspendAllSessions();
 			void flushPendingSave();
 		};
 	});
@@ -276,7 +302,10 @@
 			<VaultLockScreen
 				vault={activeVault}
 				containerName={activeContainer?.name ?? 'AoniKeep'}
-				containerIcon={activeContainer?.icon ?? '🌲'} />
+				containerIcon={activeContainer?.icon ?? '🌲'}
+				pendingNotificationsCount={activeContainer
+					? reminderManager.getUnreadCountForContainer(activeContainer.id)
+					: 0} />
 		{:else}
 			<div class="workspace">
 				{#if mobileSidebarOpen}
@@ -294,6 +323,7 @@
 						containerIcon={activeContainer?.icon ?? '🌲'}
 						onselect={() => {
 							flushPendingSave();
+							activeView = 'notes';
 							mobileSidebarOpen = false;
 						}} />
 				</div>
@@ -323,6 +353,37 @@
 						</nav>
 
 						<div class="topbar-actions">
+							<div class="view-switch" role="tablist" aria-label="Vista principal">
+								<button
+									type="button"
+									role="tab"
+									aria-selected={activeView === 'notes'}
+									class="top-btn view-tab"
+									class:active={activeView === 'notes'}
+									onclick={() => (activeView = 'notes')}>
+									📝 Notas
+								</button>
+								<button
+									type="button"
+									role="tab"
+									aria-selected={activeView === 'calendar'}
+									class="top-btn view-tab"
+									class:active={activeView === 'calendar'}
+									onclick={() => {
+										flushPendingSave();
+										activeView = 'calendar';
+									}}>
+									📅 Calendario
+								</button>
+							</div>
+							<button
+								type="button"
+								class="top-btn"
+								class:update-dot={reminderManager.unreadCount > 0}
+								title="Notificaciones y recordatorios"
+								onclick={() => (notificationsOpen = true)}>
+								🔔{#if reminderManager.unreadCount > 0} ({reminderManager.unreadCount}){/if}
+							</button>
 							<button
 								type="button"
 								class="top-btn"
@@ -401,7 +462,14 @@
 						</div>
 					</header>
 
-					{#if !activeVault.selectedNode}
+					{#if activeView === 'calendar'}
+						<CalendarView
+							vault={activeVault}
+							onopennode={(nodeId) => {
+								activeView = 'notes';
+								void openInternalNode(nodeId);
+							}} />
+					{:else if !activeVault.selectedNode}
 						<div class="empty-editor">
 							<p>Seleccioná una nota del árbol o creá una nueva.</p>
 						</div>
@@ -505,6 +573,15 @@
 	{#if containerManagerOpen}
 		<ContainerManagerModal onclose={() => (containerManagerOpen = false)} />
 	{/if}
+	{/if}
+
+	{#if notificationsOpen}
+		<NotificationsModal
+			onclose={() => (notificationsOpen = false)}
+			onopenitem={(containerId) => {
+				void containers.selectTab(containerId);
+				activeView = 'calendar';
+			}} />
 	{/if}
 
 	<UpdateDialog onbeforeexit={flushPendingSave} />
@@ -671,6 +748,26 @@
 	.loading-note {
 		color: var(--fg-muted);
 		font-size: 0.9rem;
+	}
+
+	.view-switch {
+		display: inline-flex;
+		gap: 2px;
+		padding: 2px;
+		border-radius: 7px;
+		border: 1px solid var(--border-subtle, var(--border));
+		background: var(--bg-elevated, var(--bg-sidebar));
+	}
+
+	.view-tab {
+		border: none;
+		background: transparent;
+	}
+
+	.view-tab.active {
+		background: var(--accent, #2563eb);
+		color: #fff;
+		border-radius: 5px;
 	}
 
 	@media (max-width: 768px) {

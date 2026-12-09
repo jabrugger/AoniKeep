@@ -262,6 +262,21 @@ export async function moveStoredGoogleDriveSession(
 	}
 }
 
+export async function revokeGoogleAccessToken(accessToken: string | null): Promise<void> {
+	const trimmed = accessToken?.trim();
+	if (!trimmed) return;
+	try {
+		await fetch(GOOGLE_REVOKE_URL, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+			body: new URLSearchParams({ token: trimmed }),
+			keepalive: true,
+		});
+	} catch {
+		// Best-effort revoke when offline
+	}
+}
+
 export async function disconnectGoogleDriveOAuth(
 	containerId: string,
 	accessToken: string | null,
@@ -275,15 +290,5 @@ export async function disconnectGoogleDriveOAuth(
 		return;
 	}
 
-	if (accessToken?.trim()) {
-		try {
-			await fetch(GOOGLE_REVOKE_URL, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-				body: new URLSearchParams({ token: accessToken.trim() }),
-			});
-		} catch {
-			// Best-effort revoke when offline
-		}
-	}
+	await revokeGoogleAccessToken(accessToken);
 }

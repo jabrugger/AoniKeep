@@ -98,5 +98,41 @@ export interface StoredNodeRevisionRecord {
 	createdAt: number;
 }
 
+export type CalendarItemKind = 'event' | 'task';
+
+export interface CalendarItem {
+	id: string;
+	kind: CalendarItemKind;
+	title: string;
+	description: string;
+	/** Local calendar date in YYYY-MM-DD format */
+	date: string;
+	allDay: boolean;
+	/** Local start time in HH:mm format when allDay is false */
+	startTime: string | null;
+	/** Optional local end time in HH:mm format when allDay is false */
+	endTime: string | null;
+	completed: boolean;
+	color: string | null;
+	/** Optional link to a note node in the same container */
+	linkedNodeId: string | null;
+	/** Minutes before start to fire reminder; null disables reminder */
+	reminderMinutesBefore: number | null;
+	/** Precomputed epoch ms when the reminder should fire; null if disabled */
+	reminderAt: number | null;
+	createdAt: number;
+	updatedAt: number;
+	deletedAt: number | null;
+	rev: number;
+}
+
+export interface StoredCalendarItemRecord {
+	id: string;
+	envelope: EncryptedEnvelope;
+	updatedAt: number;
+	dirty: boolean;
+	deleted: boolean;
+}
+
 export type SortMode = 'manual' | 'alpha-asc' | 'alpha-desc';
 export type ThemeMode = 'system' | 'light' | 'dark';

@@ -15,8 +15,11 @@ import {
 	getSubtreeIds,
 	type FlatTreeItem,
 } from '../tree/treeUtils.js';
+import { computeReminderAt } from '../calendar/calendarUtils.js';
 import type {
 	AttachmentMeta,
+	CalendarItem,
+	CalendarItemKind,
 	NodeBody,
 	NodeMeta,
 	NodeRevision,
@@ -35,6 +38,7 @@ export class VaultStore {
 	vaultMeta = $state<VaultMeta | null>(null);
 	nodes = $state<NodeMeta[]>([]);
 	deletedNodes = $state<NodeMeta[]>([]);
+	calendarItems = $state<CalendarItem[]>([]);
 	selectedNodeId = $state<string | null>(null);
 	selectedBody = $state<NodeBody | null>(null);
 	selectedAttachments = $state<AttachmentMeta[]>([]);
@@ -53,6 +57,7 @@ export class VaultStore {
 	private pinFailedAttempts = 0;
 	private pinLockedUntil = 0;
 	private autoLockTimer: ReturnType<typeof setTimeout> | null = null;
+	private lockListeners = new Set<() => void>();
 
 	visibleTree = $derived<FlatTreeItem[]>(
 		flattenVisibleTree(this.nodes, this.expandedIds, this.sortMode),
@@ -110,6 +115,7 @@ export class VaultStore {
 		this.key = key;
 		this.nodes = [];
 		this.deletedNodes = [];
+		this.calendarItems = [];
 		this.bodyCache.clear();
 		this.lastSnapshotAt.clear();
 		this.unlockedProtectedIds = new Set();
@@ -129,12 +135,16 @@ export class VaultStore {
 		if (!this.vaultMeta) throw new Error('No hay bóveda inicializada');
 		this.error = null;
 		const key = await verifyAndUnlockVault(this.vaultMeta, password);
-		const allMetas = await this.db.getAllNodeMeta(key);
+		const [allMetas, allCalendar] = await Promise.all([
+			this.db.getAllNodeMeta(key),
+			this.db.getAllCalendarItems(key),
+		]);
 		this.key = key;
 		this.nodes = allMetas.filter((n) => n.deletedAt === null);
 		this.deletedNodes = allMetas
 			.filter((n) => n.deletedAt !== null)
 			.sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0));
+		this.calendarItems = allCalendar.filter((c) => c.deletedAt === null);
 		this.bodyCache.clear();
 		this.lastSnapshotAt.clear();
 		this.unlockedProtectedIds = new Set();
@@ -164,12 +174,20 @@ export class VaultStore {
 		}
 	}
 
+	onLock(listener: () => void): () => void {
+		this.lockListeners.add(listener);
+		return () => {
+			this.lockListeners.delete(listener);
+		};
+	}
+
 	lock(): void {
 		this.clearAutoLock();
 		this.revokeAllObjectUrls();
 		this.key = null;
 		this.nodes = [];
 		this.deletedNodes = [];
+		this.calendarItems = [];
 		this.selectedNodeId = null;
 		this.selectedBody = null;
 		this.selectedAttachments = [];
@@ -177,6 +195,13 @@ export class VaultStore {
 		this.lastSnapshotAt.clear();
 		this.unlockedProtectedIds = new Set();
 		this.status = this.vaultMeta ? 'locked' : 'uninitialized';
+		for (const listener of this.lockListeners) {
+			try {
+				listener();
+			} catch {
+				// Ignore listener errors during lock cleanup
+			}
+		}
 	}
 
 	private revokeAllObjectUrls(): void {
@@ -874,6 +899,138 @@ export class VaultStore {
 		this.deletedNodes = this.deletedNodes.filter((n) => n.id !== id);
 	}
 
+	// --- Encrypted Calendar Events & Tasks ---
+
+	async createCalendarItem(input: {
+		kind: CalendarItemKind;
+		title: string;
+		description?: string;
+		date: string;
+		allDay?: boolean;
+		startTime?: string | null;
+		endTime?: string | null;
+		color?: string | null;
+		linkedNodeId?: string | null;
+		reminderMinutesBefore?: number | null;
+	}): Promise<CalendarItem> {
+		if (!this.key) throw new Error('La bóveda está bloqueada.');
+		const now = Date.now();
+		const allDay = input.allDay ?? true;
+		const startTime = allDay ? null : (input.startTime?.trim() || '09:00');
+		const endTime = allDay ? null : (input.endTime?.trim() || null);
+		const reminderMinutesBefore = input.reminderMinutesBefore ?? null;
+		const reminderAt = computeReminderAt(input.date, allDay, startTime, reminderMinutesBefore);
+
+		const item: CalendarItem = {
+			id: globalThis.crypto.randomUUID(),
+			kind: input.kind,
+			title: input.title.trim() || (input.kind === 'task' ? 'Nueva tarea' : 'Nuevo evento'),
+			description: input.description ?? '',
+			date: input.date,
+			allDay,
+			startTime,
+			endTime,
+			completed: false,
+			color: input.color ?? (input.kind === 'task' ? '#10b981' : '#3b82f6'),
+			linkedNodeId: input.linkedNodeId ?? null,
+			reminderMinutesBefore,
+			reminderAt,
+			createdAt: now,
+			updatedAt: now,
+			deletedAt: null,
+			rev: 1,
+		};
+		await this.trackWrite(this.db.saveCalendarItem(this.key, item, true));
+		this.calendarItems = [...this.calendarItems, item];
+		return item;
+	}
+
+	async updateCalendarItem(
+		id: string,
+		patch: Partial<
+			Pick<
+				CalendarItem,
+				| 'kind'
+				| 'title'
+				| 'description'
+				| 'date'
+				| 'allDay'
+				| 'startTime'
+				| 'endTime'
+				| 'completed'
+				| 'color'
+				| 'linkedNodeId'
+				| 'reminderMinutesBefore'
+			>
+		>,
+	): Promise<CalendarItem | null> {
+		if (!this.key) return null;
+		const existing = this.calendarItems.find((c) => c.id === id);
+		if (!existing) return null;
+
+		const nextDate = patch.date ?? existing.date;
+		const nextAllDay = patch.allDay ?? existing.allDay;
+		const nextStartTime = nextAllDay
+			? null
+			: (patch.startTime !== undefined ? patch.startTime : existing.startTime) || '09:00';
+		const nextEndTime = nextAllDay
+			? null
+			: patch.endTime !== undefined
+				? patch.endTime
+				: existing.endTime;
+		const nextReminderMinutes =
+			patch.reminderMinutesBefore !== undefined
+				? patch.reminderMinutesBefore
+				: existing.reminderMinutesBefore;
+		const nextCompleted = patch.completed ?? existing.completed;
+		const nextReminderAt = nextCompleted
+			? null
+			: computeReminderAt(nextDate, nextAllDay, nextStartTime, nextReminderMinutes);
+
+		const updated: CalendarItem = {
+			...existing,
+			...patch,
+			title:
+				patch.title !== undefined
+					? patch.title.trim() || existing.title
+					: existing.title,
+			date: nextDate,
+			allDay: nextAllDay,
+			startTime: nextStartTime,
+			endTime: nextEndTime,
+			completed: nextCompleted,
+			reminderMinutesBefore: nextReminderMinutes,
+			reminderAt: nextReminderAt,
+			updatedAt: Date.now(),
+			rev: existing.rev + 1,
+		};
+		await this.trackWrite(this.db.saveCalendarItem(this.key, updated, true));
+		this.calendarItems = this.calendarItems.map((c) => (c.id === id ? updated : c));
+		return updated;
+	}
+
+	async toggleCalendarTask(id: string): Promise<void> {
+		const existing = this.calendarItems.find((c) => c.id === id);
+		if (!existing) return;
+		await this.updateCalendarItem(id, { completed: !existing.completed });
+	}
+
+	async deleteCalendarItem(id: string): Promise<void> {
+		if (!this.key) return;
+		const existing = this.calendarItems.find((c) => c.id === id);
+		if (!existing) return;
+		const now = Date.now();
+		const tombstone: CalendarItem = {
+			...existing,
+			reminderAt: null,
+			deletedAt: now,
+			updatedAt: now,
+			rev: existing.rev + 1,
+		};
+		await this.trackWrite(this.db.saveCalendarItem(this.key, tombstone, true));
+		this.calendarItems = this.calendarItems.filter((c) => c.id !== id);
+	}
+
 	async syncWithAdapter(
 		adapter: SyncAdapter,
 		prevSyncedRevs: Record<string, number>,
@@ -893,7 +1050,12 @@ export class VaultStore {
 				}
 			},
 		});
-		if (result.summary.pulledNodes > 0 || result.summary.conflicts > 0 || result.summary.pulledBlobs > 0) {
+		if (
+			result.summary.pulledNodes > 0 ||
+			result.summary.conflicts > 0 ||
+			result.summary.pulledBlobs > 0 ||
+			(result.summary.pulledCalendar ?? 0) > 0
+		) {
 			await this.reloadFromDb();
 		}
 		return result;
@@ -901,11 +1063,15 @@ export class VaultStore {
 
 	private async reloadFromDb(): Promise<void> {
 		if (!this.key) return;
-		const allMetas = await this.db.getAllNodeMeta(this.key);
+		const [allMetas, allCalendar] = await Promise.all([
+			this.db.getAllNodeMeta(this.key),
+			this.db.getAllCalendarItems(this.key),
+		]);
 		this.nodes = allMetas.filter((n) => n.deletedAt === null);
 		this.deletedNodes = allMetas
 			.filter((n) => n.deletedAt !== null)
 			.sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0));
+		this.calendarItems = allCalendar.filter((c) => c.deletedAt === null);
 		this.bodyCache.clear();
 		if (this.selectedNodeId) {
 			const stillActive = this.nodes.some((n) => n.id === this.selectedNodeId);

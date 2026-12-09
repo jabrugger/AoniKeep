@@ -5,9 +5,15 @@
 		vault: VaultStore;
 		containerName?: string;
 		containerIcon?: string;
+		pendingNotificationsCount?: number;
 	}
 
-	let { vault, containerName = 'AoniKeep', containerIcon = '🌲' }: Props = $props();
+	let {
+		vault,
+		containerName = 'AoniKeep',
+		containerIcon = '🌲',
+		pendingNotificationsCount = 0,
+	}: Props = $props();
 
 	let password = $state('');
 	let confirmPassword = $state('');
@@ -68,6 +74,14 @@
 				{/if}
 			</p>
 		</header>
+
+		{#if !isSetup && pendingNotificationsCount > 0}
+			<div class="pending-notif-banner" role="status">
+				🔔 {pendingNotificationsCount === 1
+					? 'Hay una notificación pendiente en este contenedor.'
+					: `Hay ${pendingNotificationsCount} notificaciones pendientes en este contenedor.`} Desbloquealo para ver el detalle.
+			</div>
+		{/if}
 
 		<form class="lock-form" onsubmit={handleSubmit}>
 			<label class="field">
@@ -160,6 +174,17 @@
 		color: var(--fg-secondary);
 		font-size: 0.9rem;
 		line-height: 1.45;
+	}
+
+	.pending-notif-banner {
+		margin-bottom: 16px;
+		padding: 10px 12px;
+		border-radius: 8px;
+		border: 1px solid color-mix(in srgb, var(--accent, #2563eb) 45%, var(--border-subtle));
+		background: color-mix(in srgb, var(--accent, #2563eb) 12%, var(--bg-surface));
+		color: var(--fg-primary);
+		font-size: 0.84rem;
+		line-height: 1.4;
 	}
 
 	.lock-form {

@@ -1,8 +1,16 @@
 import { base64ToBytes, bytesToBase64, decryptJson, encryptJson } from '../crypto/vaultCrypto.js';
 import type { VaultDb } from '../storage/vaultDb.js';
-import type { NodeBody, NodeMeta, StoredAttachmentRecord, VaultMeta } from '../types.js';
+import type {
+	CalendarItem,
+	NodeBody,
+	NodeMeta,
+	StoredAttachmentRecord,
+	StoredCalendarItemRecord,
+	VaultMeta,
+} from '../types.js';
 import type {
 	RemoteAttachmentBundle,
+	RemoteCalendarBundle,
 	RemoteFileMeta,
 	RemoteNodeBundle,
 	SyncAdapter,
@@ -14,6 +22,8 @@ const NODE_PREFIX = 'nodes/';
 const NODE_SUFFIX = '.enc';
 const BLOB_PREFIX = 'blobs/';
 const BLOB_SUFFIX = '.enc';
+const CALENDAR_PREFIX = 'calendar/';
+const CALENDAR_SUFFIX = '.enc';
 const CONFLICTS_TITLE = 'Conflictos';
 
 function nodePath(id: string): string {
@@ -22,6 +32,10 @@ function nodePath(id: string): string {
 
 function blobPath(id: string): string {
 	return `${BLOB_PREFIX}${id}${BLOB_SUFFIX}`;
+}
+
+function calendarPath(id: string): string {
+	return `${CALENDAR_PREFIX}${id}${CALENDAR_SUFFIX}`;
 }
 
 function parseIdFromPath(path: string, prefix: string, suffix: string): string | null {
@@ -707,6 +721,110 @@ export async function syncVault(
 			}
 		}
 	}
+
+	// 5. Sync encrypted calendar items (`calendar/<id>.enc`) with LWW by rev/updatedAt
+	const localCalRecords = await db.getAllRawCalendarRecords();
+	const localCalMap = new Map<string, StoredCalendarItemRecord>();
+	for (const rec of localCalRecords) {
+		localCalMap.set(rec.id, rec);
+	}
+	const remoteCalFiles = new Map<string, RemoteFileMeta>();
+	for (const rf of remoteFiles) {
+		const cid = parseIdFromPath(rf.path, CALENDAR_PREFIX, CALENDAR_SUFFIX);
+		if (cid) remoteCalFiles.set(cid, rf);
+	}
+
+	const allCalIds = new Set<string>([...localCalMap.keys(), ...remoteCalFiles.keys()]);
+	let pushedCalendar = 0;
+	let pulledCalendar = 0;
+
+	for (const id of allCalIds) {
+		const path = calendarPath(id);
+		const localRec = localCalMap.get(id);
+		const remoteFile = remoteCalFiles.get(id);
+
+		if (localRec && !remoteFile) {
+			const localItem = await decryptJson<CalendarItem>(key, localRec.envelope);
+			const bundle: RemoteCalendarBundle = {
+				version: 1,
+				id: localItem.id,
+				rev: localItem.rev,
+				updatedAt: localItem.updatedAt,
+				deleted: localItem.deletedAt !== null,
+				envelope: localRec.envelope,
+			};
+			await adapter.putText(path, JSON.stringify(bundle));
+			delete syncedFileEtags[path];
+			await db.markCalendarClean(id);
+			pushedCalendar++;
+			continue;
+		}
+
+		if (remoteFile) {
+			if (localRec && !localRec.dirty && remoteFile.etag && syncedFileEtags[path] === remoteFile.etag) {
+				continue;
+			}
+			const raw = await adapter.getText(path);
+			if (!raw) continue;
+			const remoteBundle = JSON.parse(raw) as RemoteCalendarBundle;
+			const remoteItem = await decryptJson<CalendarItem>(key, remoteBundle.envelope);
+			if (remoteItem.id !== id || remoteItem.rev !== remoteBundle.rev) {
+				throw new Error(`Integridad remota comprometida en evento de calendario ${id}.`);
+			}
+
+			if (!localRec) {
+				await db.putRawCalendarRecord({
+					id,
+					envelope: remoteBundle.envelope,
+					updatedAt: remoteItem.updatedAt,
+					dirty: false,
+					deleted: remoteItem.deletedAt !== null,
+				});
+				if (remoteFile.etag) syncedFileEtags[path] = remoteFile.etag;
+				pulledCalendar++;
+				continue;
+			}
+
+			const localItem = await decryptJson<CalendarItem>(key, localRec.envelope);
+			const remoteWins =
+				remoteItem.rev > localItem.rev ||
+				(remoteItem.rev === localItem.rev && remoteItem.updatedAt > localItem.updatedAt);
+
+			if (remoteWins) {
+				await db.putRawCalendarRecord({
+					id,
+					envelope: remoteBundle.envelope,
+					updatedAt: remoteItem.updatedAt,
+					dirty: false,
+					deleted: remoteItem.deletedAt !== null,
+				});
+				if (remoteFile.etag) syncedFileEtags[path] = remoteFile.etag;
+				pulledCalendar++;
+			} else if (
+				localRec.dirty ||
+				localItem.rev > remoteItem.rev ||
+				localItem.updatedAt > remoteItem.updatedAt
+			) {
+				const pushBundle: RemoteCalendarBundle = {
+					version: 1,
+					id: localItem.id,
+					rev: localItem.rev,
+					updatedAt: localItem.updatedAt,
+					deleted: localItem.deletedAt !== null,
+					envelope: localRec.envelope,
+				};
+				await adapter.putText(path, JSON.stringify(pushBundle));
+				delete syncedFileEtags[path];
+				await db.markCalendarClean(id);
+				pushedCalendar++;
+			} else if (remoteFile.etag) {
+				syncedFileEtags[path] = remoteFile.etag;
+			}
+		}
+	}
+
+	if (pushedCalendar > 0) summary.pushedCalendar = pushedCalendar;
+	if (pulledCalendar > 0) summary.pulledCalendar = pulledCalendar;
 
 	// Do NOT blindly overwrite syncedFileEtags via a trailing listFiles() call:
 	// another device could have modified a different file concurrently, and recording
