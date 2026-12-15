@@ -14,6 +14,7 @@
 	import NotificationsModal from '../lib/components/NotificationsModal.svelte';
 	import PortabilityModal from '../lib/components/PortabilityModal.svelte';
 	import ProtectedGate from '../lib/components/ProtectedGate.svelte';
+	import QuickJumpModal, { type QuickJumpActionId } from '../lib/components/QuickJumpModal.svelte';
 	import SyncModal from '../lib/components/SyncModal.svelte';
 	import TreeSidebar from '../lib/components/TreeSidebar.svelte';
 	import UpdateDialog from '../lib/components/UpdateDialog.svelte';
@@ -32,6 +33,7 @@
 
 	let mobileSidebarOpen = $state(false);
 	let globalSearchOpen = $state(false);
+	let quickJumpOpen = $state(false);
 	let containerManagerOpen = $state(false);
 	let nodeHistoryOpen = $state(false);
 	let containerHistoryOpen = $state(false);
@@ -139,6 +141,7 @@
 			if (containers.activeId === id) {
 				syncModalOpen = false;
 				deviceUnlockOpen = false;
+				quickJumpOpen = false;
 			}
 		});
 
@@ -168,6 +171,15 @@
 				e.preventDefault();
 				flushPendingSave();
 				globalSearchOpen = true;
+			} else if (
+				containers.activeVault?.status === 'unlocked' &&
+				mod &&
+				!e.shiftKey &&
+				(e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'p')
+			) {
+				e.preventDefault();
+				flushPendingSave();
+				quickJumpOpen = true;
 			} else if (
 				containers.activeVault?.status === 'unlocked' &&
 				mod &&
@@ -338,6 +350,27 @@
 		await store.restoreAttachmentVersion(id, att.id);
 	}
 
+	async function handleQuickJumpAction(actionId: QuickJumpActionId) {
+		const store = activeVault;
+		if (!store || store.status !== 'unlocked') return;
+		await flushPendingSave();
+		if (actionId === 'new-note') {
+			const created = await store.createNode(null, 'Nueva nota');
+			activeView = 'notes';
+			await store.selectNode(created.id);
+		} else if (actionId === 'open-calendar') {
+			activeView = 'calendar';
+		} else if (actionId === 'open-global-search') {
+			globalSearchOpen = true;
+		} else if (actionId === 'open-sync') {
+			syncModalOpen = true;
+		} else if (actionId === 'open-access') {
+			deviceUnlockOpen = true;
+		} else if (actionId === 'lock-vault') {
+			store.lock();
+		}
+	}
+
 	function themeIcon() {
 		if (theme.mode === 'dark') return '🌙';
 		if (theme.mode === 'light') return '☀️';
@@ -456,6 +489,16 @@
 								title="Notificaciones y recordatorios"
 								onclick={() => (notificationsOpen = true)}>
 								🔔{#if reminderManager.unreadCount > 0} ({reminderManager.unreadCount}){/if}
+							</button>
+							<button
+								type="button"
+								class="top-btn"
+								title="Salto rápido a nota, #etiqueta o acción (Ctrl+K)"
+								onclick={() => {
+									flushPendingSave();
+									quickJumpOpen = true;
+								}}>
+								⚡ Ir a…
 							</button>
 							<button
 								type="button"
@@ -622,6 +665,18 @@
 					vault={activeVault}
 					onselecthit={(hit, opts) => void handleGlobalSearchHit(hit, opts)}
 					onclose={() => (globalSearchOpen = false)} />
+			{/if}
+
+			{#if quickJumpOpen}
+				<QuickJumpModal
+					vault={activeVault}
+					onselectnote={(nodeId) => {
+						activeView = 'notes';
+						void openInternalNode(nodeId);
+					}}
+					onselectcalendar={() => (activeView = 'calendar')}
+					onaction={(actionId) => void handleQuickJumpAction(actionId)}
+					onclose={() => (quickJumpOpen = false)} />
 			{/if}
 
 			{#if nodeHistoryOpen && activeVault.selectedNode && !activeVault.isSelectedProtectedLocked}

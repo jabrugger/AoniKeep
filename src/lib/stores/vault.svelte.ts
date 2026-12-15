@@ -103,6 +103,27 @@ export class VaultStore {
 		),
 	);
 
+	pinnedNodes = $derived<NodeMeta[]>(
+		this.nodes
+			.filter((n) => n.deletedAt === null && Boolean(n.isPinned))
+			.sort((a, b) => a.title.localeCompare(b.title)),
+	);
+
+	allTags = $derived<Array<{ tag: string; count: number }>>(
+		(() => {
+			const counts = new Map<string, number>();
+			for (const n of this.nodes) {
+				if (n.deletedAt !== null || !n.tags?.length) continue;
+				for (const t of n.tags) {
+					counts.set(t, (counts.get(t) ?? 0) + 1);
+				}
+			}
+			return Array.from(counts.entries())
+				.map(([tag, count]) => ({ tag, count }))
+				.sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+		})(),
+	);
+
 	constructor(db?: VaultDb) {
 		this.db = db ?? new VaultDb();
 	}
@@ -508,7 +529,9 @@ export class VaultStore {
 
 	async updateNodeMeta(
 		id: string,
-		patch: Partial<Pick<NodeMeta, 'title' | 'icon' | 'color' | 'isReadOnly' | 'isProtected'>>,
+		patch: Partial<
+			Pick<NodeMeta, 'title' | 'icon' | 'color' | 'isReadOnly' | 'isProtected' | 'isPinned' | 'tags'>
+		>,
 	): Promise<void> {
 		const key = this.key;
 		if (!key) return;
@@ -540,6 +563,32 @@ export class VaultStore {
 			next.add(id);
 			this.unlockedProtectedIds = next;
 		}
+	}
+
+	async togglePinNode(id: string): Promise<void> {
+		const node = this.nodes.find((n) => n.id === id);
+		if (!node) return;
+		await this.updateNodeMeta(id, { isPinned: !node.isPinned });
+	}
+
+	async addTagToNode(id: string, rawTag: string): Promise<void> {
+		const node = this.nodes.find((n) => n.id === id);
+		if (!node) return;
+		const normalized = rawTag
+			.trim()
+			.replace(/^#+/, '')
+			.toLowerCase()
+			.replace(/\s+/g, '-');
+		if (!normalized) return;
+		const existing = node.tags ?? [];
+		if (existing.includes(normalized)) return;
+		await this.updateNodeMeta(id, { tags: [...existing, normalized] });
+	}
+
+	async removeTagFromNode(id: string, tag: string): Promise<void> {
+		const node = this.nodes.find((n) => n.id === id);
+		if (!node || !node.tags?.length) return;
+		await this.updateNodeMeta(id, { tags: node.tags.filter((t) => t !== tag) });
 	}
 
 	async saveNodeContent(id: string, content: string): Promise<void> {

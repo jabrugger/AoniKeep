@@ -29,6 +29,8 @@ export interface NodeMeta {
 	color: string | null;
 	isReadOnly: boolean;
 	isProtected: boolean;
+	isPinned?: boolean;
+	tags?: string[];
 	attachmentIds: string[];
 	createdAt: number;
 	updatedAt: number;

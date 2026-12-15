@@ -9,6 +9,7 @@
 	}: { vault: VaultStore; node: NodeMeta; onopenhistory?: () => void } = $props();
 
 	let showStyleMenu = $state(false);
+	let tagInput = $state('');
 
 	const ICONS = ['📄', '📝', '📁', '🌲', '💡', '🔑', '📌', '📚', '💻', '✅', '⭐', '🧪'];
 	const COLORS = [null, '#38bdf8', '#34d399', '#fbbf24', '#f87171', '#a78bfa', '#f472b6'];
@@ -16,6 +17,23 @@
 	const isProtectedLocked = $derived(
 		node.isProtected && !vault.unlockedProtectedIds.has(node.id),
 	);
+
+	async function togglePin() {
+		if (isProtectedLocked) return;
+		await vault.togglePinNode(node.id);
+	}
+
+	async function commitTagInput() {
+		if (isProtectedLocked || node.isReadOnly) return;
+		const val = tagInput.trim();
+		if (!val) return;
+		tagInput = '';
+		for (const part of val.split(',')) {
+			if (part.trim()) {
+				await vault.addTagToNode(node.id, part);
+			}
+		}
+	}
 
 	async function toggleReadOnly() {
 		if (isProtectedLocked) return;
@@ -46,6 +64,16 @@
 		disabled={isProtectedLocked}
 		onclick={() => (showStyleMenu = !showStyleMenu)}>
 		{node.icon ?? '📄'} Ícono / Color
+	</button>
+
+	<button
+		type="button"
+		class="pill"
+		class:active={Boolean(node.isPinned)}
+		disabled={isProtectedLocked}
+		title={node.isPinned ? 'Quitar de favoritos' : 'Fijar en favoritos'}
+		onclick={togglePin}>
+		{node.isPinned ? '⭐ Fijada' : '☆ Fijar'}
 	</button>
 
 	<button
@@ -86,6 +114,46 @@
 		Eliminar
 	</button>
 </div>
+
+{#if !isProtectedLocked}
+	<div class="tags-bar" aria-label="Etiquetas de la nota">
+		<span class="tags-label">🏷️</span>
+		{#each node.tags ?? [] as tag (tag)}
+			<span class="tag-chip">
+				#{tag}
+				{#if !node.isReadOnly}
+					<button
+						type="button"
+						class="tag-del"
+						aria-label={`Quitar etiqueta ${tag}`}
+						onclick={() => void vault.removeTagFromNode(node.id, tag)}>
+						×
+					</button>
+				{/if}
+			</span>
+		{/each}
+		{#if !node.isReadOnly}
+			<input
+				type="text"
+				class="tag-input"
+				list="aonikeep-all-tags"
+				bind:value={tagInput}
+				placeholder="+ etiqueta (Enter)"
+				onkeydown={(e) => {
+					if (e.key === 'Enter' || e.key === ',') {
+						e.preventDefault();
+						void commitTagInput();
+					}
+				}}
+				onblur={() => void commitTagInput()} />
+			<datalist id="aonikeep-all-tags">
+				{#each vault.allTags as entry (entry.tag)}
+					<option value={entry.tag}></option>
+				{/each}
+			</datalist>
+		{/if}
+	</div>
+{/if}
 
 {#if showStyleMenu}
 	<div class="style-picker">
@@ -159,6 +227,63 @@
 	.pill.warn {
 		border-color: var(--warning);
 		color: var(--warning);
+	}
+
+	.tags-bar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 5px;
+		padding: 5px 16px;
+		border-bottom: 1px solid var(--border-subtle);
+		background: var(--bg-app);
+		font-size: 0.76rem;
+	}
+
+	.tags-label {
+		opacity: 0.75;
+	}
+
+	.tag-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		padding: 2px 8px;
+		border-radius: 999px;
+		background: color-mix(in srgb, var(--accent, #2563eb) 14%, var(--bg-surface));
+		border: 1px solid color-mix(in srgb, var(--accent, #2563eb) 35%, var(--border-subtle));
+		color: var(--fg-primary);
+		font-weight: 500;
+	}
+
+	.tag-del {
+		border: none;
+		background: transparent;
+		color: var(--fg-secondary);
+		cursor: pointer;
+		padding: 0 2px;
+		font-size: 0.85rem;
+		line-height: 1;
+	}
+
+	.tag-del:hover {
+		color: var(--danger, #ef4444);
+	}
+
+	.tag-input {
+		border: 1px dashed var(--border-subtle);
+		background: transparent;
+		color: var(--fg-primary);
+		border-radius: 999px;
+		padding: 2px 9px;
+		font-size: 0.75rem;
+		width: 130px;
+		outline: none;
+	}
+
+	.tag-input:focus {
+		border-color: var(--accent, #2563eb);
+		border-style: solid;
 	}
 
 	.pill.danger {

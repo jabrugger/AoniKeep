@@ -44,6 +44,21 @@
 
 	let draggedId = $state<string | null>(null);
 	let dropTargetId = $state<string | '__root__' | null>(null);
+	let activeTagFilter = $state<string | null>(null);
+
+	const filteredTagNodes = $derived(
+		activeTagFilter
+			? vault.nodes
+					.filter((n) => n.deletedAt === null && Boolean(n.tags?.includes(activeTagFilter!)))
+					.sort((a, b) => a.title.localeCompare(b.title))
+			: [],
+	);
+
+	$effect(() => {
+		if (activeTagFilter && !vault.allTags.some((t) => t.tag === activeTagFilter)) {
+			activeTagFilter = null;
+		}
+	});
 
 	function cycleSort() {
 		const order: SortMode[] = ['manual', 'alpha-asc', 'alpha-desc'];
@@ -143,6 +158,49 @@
 		</div>
 	</div>
 
+	{#if vault.pinnedNodes.length > 0}
+		<div class="pinned-section" aria-label="Favoritos">
+			<div class="section-label">⭐ Favoritos</div>
+			<div class="pinned-list">
+				{#each vault.pinnedNodes as pinned (pinned.id)}
+					<button
+						type="button"
+						class="pinned-row"
+						class:selected={vault.selectedNodeId === pinned.id}
+						onclick={() => handleSelect(pinned.id)}>
+						<span aria-hidden="true">{pinned.icon ?? '📄'}</span>
+						<span class="pinned-title">{pinned.title || 'Sin título'}</span>
+					</button>
+				{/each}
+			</div>
+		</div>
+	{/if}
+
+	{#if vault.allTags.length > 0}
+		<div class="tags-filter-section" aria-label="Filtrar por etiqueta">
+			<div class="section-label-row">
+				<span class="section-label">🏷️ Etiquetas</span>
+				{#if activeTagFilter}
+					<button type="button" class="clear-tag-btn" onclick={() => (activeTagFilter = null)}>
+						× Quitar
+					</button>
+				{/if}
+			</div>
+			<div class="tag-pills">
+				{#each vault.allTags as entry (entry.tag)}
+					<button
+						type="button"
+						class="tag-filter-pill"
+						class:active={activeTagFilter === entry.tag}
+						onclick={() =>
+							(activeTagFilter = activeTagFilter === entry.tag ? null : entry.tag)}>
+						#{entry.tag} <small>({entry.count})</small>
+					</button>
+				{/each}
+			</div>
+		</div>
+	{/if}
+
 	<div
 		class="tree-list"
 		role="tree"
@@ -150,7 +208,24 @@
 		aria-label="Árbol de notas"
 		ondragover={onDragOverRoot}
 		ondrop={onDropOnRoot}>
-		{#if vault.visibleTree.length === 0}
+		{#if activeTagFilter}
+			{#if filteredTagNodes.length === 0}
+				<div class="empty-tree">
+					<p>No hay notas con #{activeTagFilter}.</p>
+				</div>
+			{:else}
+				{#each filteredTagNodes as node (node.id)}
+					<button
+						type="button"
+						class="tree-row tag-result-row"
+						class:selected={vault.selectedNodeId === node.id}
+						onclick={() => handleSelect(node.id)}>
+						<span class="node-icon" aria-hidden="true">{node.icon ?? '📄'}</span>
+						<span class="node-title">{node.title || 'Sin título'}</span>
+					</button>
+				{/each}
+			{/if}
+		{:else if vault.visibleTree.length === 0}
 			<div class="empty-tree">
 				<p>No hay notas todavía.</p>
 				<button type="button" class="icon-btn" onclick={addRootNode}>Crear primera nota</button>
@@ -348,6 +423,115 @@
 		flex: 1;
 		overflow-y: auto;
 		padding: 6px 4px 16px;
+	}
+
+	.pinned-section,
+	.tags-filter-section {
+		border-bottom: 1px solid var(--border-subtle);
+		padding: 6px 10px 8px;
+		display: flex;
+		flex-direction: column;
+		gap: 5px;
+		flex-shrink: 0;
+	}
+
+	.section-label-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+	}
+
+	.section-label {
+		font-size: 0.72rem;
+		font-weight: 600;
+		text-transform: uppercase;
+		letter-spacing: 0.03em;
+		color: var(--fg-secondary);
+	}
+
+	.clear-tag-btn {
+		border: none;
+		background: transparent;
+		color: var(--accent, #2563eb);
+		font-size: 0.72rem;
+		cursor: pointer;
+		padding: 0;
+	}
+
+	.pinned-list {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		max-height: 120px;
+		overflow-y: auto;
+	}
+
+	.pinned-row {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		width: 100%;
+		border: none;
+		background: transparent;
+		color: var(--fg-primary);
+		font-size: 0.82rem;
+		padding: 4px 6px;
+		border-radius: 6px;
+		cursor: pointer;
+		text-align: left;
+	}
+
+	.pinned-row:hover {
+		background: var(--bg-hover);
+	}
+
+	.pinned-row.selected {
+		background: var(--bg-selected);
+		font-weight: 600;
+	}
+
+	.pinned-title {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		flex: 1;
+	}
+
+	.tag-pills {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 4px;
+		max-height: 76px;
+		overflow-y: auto;
+	}
+
+	.tag-filter-pill {
+		border: 1px solid var(--border-subtle);
+		background: var(--bg-surface);
+		color: var(--fg-secondary);
+		border-radius: 999px;
+		padding: 2px 7px;
+		font-size: 0.72rem;
+		cursor: pointer;
+	}
+
+	.tag-filter-pill:hover {
+		background: var(--bg-hover);
+		color: var(--fg-primary);
+	}
+
+	.tag-filter-pill.active {
+		border-color: var(--accent, #2563eb);
+		background: color-mix(in srgb, var(--accent, #2563eb) 18%, var(--bg-surface));
+		color: var(--fg-primary);
+		font-weight: 600;
+	}
+
+	.tag-result-row {
+		width: 100%;
+		border: none;
+		background: transparent;
+		text-align: left;
 	}
 
 	.sync-footer {
