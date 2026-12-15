@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, WindowEvent,
+    AppHandle, Emitter, Manager, WindowEvent,
 };
 
 #[cfg(target_os = "windows")]
@@ -21,6 +21,7 @@ const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\R
 const WINDOWS_RUN_VALUE: &str = "AoniKeep";
 
 static KEEP_IN_TRAY_ON_CLOSE: AtomicBool = AtomicBool::new(true);
+static LOCK_ON_MINIMIZE_TO_TRAY: AtomicBool = AtomicBool::new(false);
 static ALLOW_APP_EXIT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +29,8 @@ static ALLOW_APP_EXIT: AtomicBool = AtomicBool::new(false);
 pub struct DesktopResidentSettings {
     pub start_minimized_with_windows: bool,
     pub keep_in_tray_on_close: bool,
+    #[serde(default)]
+    pub lock_on_minimize_to_tray: bool,
 }
 
 impl Default for DesktopResidentSettings {
@@ -35,6 +38,7 @@ impl Default for DesktopResidentSettings {
         Self {
             start_minimized_with_windows: false,
             keep_in_tray_on_close: true,
+            lock_on_minimize_to_tray: false,
         }
     }
 }
@@ -60,6 +64,7 @@ fn load_persisted_settings(app: &AppHandle) -> DesktopResidentSettings {
     }
 
     KEEP_IN_TRAY_ON_CLOSE.store(settings.keep_in_tray_on_close, Ordering::Relaxed);
+    LOCK_ON_MINIMIZE_TO_TRAY.store(settings.lock_on_minimize_to_tray, Ordering::Relaxed);
     settings
 }
 
@@ -128,6 +133,7 @@ pub fn restore_main_window(app: &AppHandle) {
 pub fn setup_desktop_resident(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let settings = load_persisted_settings(app.handle());
     KEEP_IN_TRAY_ON_CLOSE.store(settings.keep_in_tray_on_close, Ordering::Relaxed);
+    LOCK_ON_MINIMIZE_TO_TRAY.store(settings.lock_on_minimize_to_tray, Ordering::Relaxed);
 
     let open_item = MenuItem::with_id(app, "open", "Abrir AoniKeep", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
@@ -174,11 +180,26 @@ pub fn setup_desktop_resident(app: &tauri::App) -> Result<(), Box<dyn std::error
 }
 
 pub fn handle_window_event(window: &tauri::Window, event: &WindowEvent) {
-    if let WindowEvent::CloseRequested { api, .. } = event {
-        if !ALLOW_APP_EXIT.load(Ordering::SeqCst) && KEEP_IN_TRAY_ON_CLOSE.load(Ordering::Relaxed) {
-            api.prevent_close();
-            let _ = window.hide();
+    match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            if !ALLOW_APP_EXIT.load(Ordering::SeqCst)
+                && KEEP_IN_TRAY_ON_CLOSE.load(Ordering::Relaxed)
+            {
+                api.prevent_close();
+                let _ = window.hide();
+                if LOCK_ON_MINIMIZE_TO_TRAY.load(Ordering::Relaxed) {
+                    let _ = window.app_handle().emit("aonikeep://lock-all", ());
+                }
+            }
         }
+        WindowEvent::Resized(_) => {
+            if LOCK_ON_MINIMIZE_TO_TRAY.load(Ordering::Relaxed)
+                && window.is_minimized().unwrap_or(false)
+            {
+                let _ = window.app_handle().emit("aonikeep://lock-all", ());
+            }
+        }
+        _ => {}
     }
 }
 
@@ -192,15 +213,21 @@ pub fn set_desktop_resident_settings(
     app: AppHandle,
     start_minimized_with_windows: bool,
     keep_in_tray_on_close: bool,
+    lock_on_minimize_to_tray: Option<bool>,
 ) -> Result<DesktopResidentSettings, String> {
     #[cfg(target_os = "windows")]
     apply_windows_autostart(start_minimized_with_windows)?;
 
+    let lock_min = lock_on_minimize_to_tray
+        .unwrap_or_else(|| LOCK_ON_MINIMIZE_TO_TRAY.load(Ordering::Relaxed));
+
     let settings = DesktopResidentSettings {
         start_minimized_with_windows,
         keep_in_tray_on_close,
+        lock_on_minimize_to_tray: lock_min,
     };
     KEEP_IN_TRAY_ON_CLOSE.store(keep_in_tray_on_close, Ordering::Relaxed);
+    LOCK_ON_MINIMIZE_TO_TRAY.store(lock_min, Ordering::Relaxed);
     save_persisted_settings(&app, &settings)?;
     Ok(settings)
 }

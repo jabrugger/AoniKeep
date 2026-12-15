@@ -120,4 +120,38 @@ describe('Device PIN & Biometric unlock (per-installation)', () => {
 		vault.disableDeviceBiometric();
 		expect(vault.hasDeviceBiometric).toBe(false);
 	});
+
+	it('updates autoLockMinutes, persists it, locks on timeout, and disables auto-lock when set to 0', async () => {
+		const db = new VaultDb(`autolock-test-${crypto.randomUUID()}`);
+		const vault = new VaultStore(db);
+		await vault.createVault('clave-autolock-123');
+		expect(vault.vaultMeta?.autoLockMinutes).toBe(15);
+
+		await vault.setAutoLockMinutes(1);
+		expect(vault.vaultMeta?.autoLockMinutes).toBe(1);
+		const persisted = await db.getVaultMeta();
+		expect(persisted?.autoLockMinutes).toBe(1);
+
+		vi.useFakeTimers();
+		try {
+			vault.touchActivity();
+			vi.advanceTimersByTime(61_000);
+			expect(vault.status).toBe('locked');
+		} finally {
+			vi.useRealTimers();
+		}
+
+		await vault.unlock('clave-autolock-123');
+		await vault.setAutoLockMinutes(0);
+		expect(vault.vaultMeta?.autoLockMinutes).toBe(0);
+
+		vi.useFakeTimers();
+		try {
+			vault.touchActivity();
+			vi.advanceTimersByTime(2 * 60 * 60_000);
+			expect(vault.status).toBe('unlocked');
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });

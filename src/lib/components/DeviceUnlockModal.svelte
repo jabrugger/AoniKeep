@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { isBiometricPlatformAvailable } from '../crypto/biometricUnlock.js';
+	import { reminderManager } from '../stores/reminders.svelte.js';
 	import type { VaultStore } from '../stores/vault.svelte.js';
+	import { isTauriDesktop } from '../sync/googleAuth.js';
 
 	interface Props {
 		vault: VaultStore;
@@ -10,6 +12,21 @@
 	}
 
 	let { vault, containerName, onclose }: Props = $props();
+
+	const desktopMode = isTauriDesktop();
+	const AUTO_LOCK_OPTIONS = [
+		{ label: '1 minuto', value: 1 },
+		{ label: '5 minutos', value: 5 },
+		{ label: '15 minutos', value: 15 },
+		{ label: '30 minutos', value: 30 },
+		{ label: '1 hora', value: 60 },
+		{ label: 'Nunca', value: 0 },
+	];
+
+	let autoLockMinutes = $state(15);
+	let autoLockMsg = $state<string | null>(null);
+	let autoLockErr = $state<string | null>(null);
+	let savingTrayLock = $state(false);
 
 	let pinMasterPassword = $state('');
 	let newPin = $state('');
@@ -32,7 +49,43 @@
 			return;
 		}
 		requirePasswordOnRestart = vault.devicePinRequirePasswordOnRestart;
+		autoLockMinutes = vault.vaultMeta?.autoLockMinutes ?? 15;
 	});
+
+	async function handleAutoLockChange(e: Event) {
+		const value = Number((e.currentTarget as HTMLSelectElement).value);
+		autoLockMsg = null;
+		autoLockErr = null;
+		try {
+			await vault.setAutoLockMinutes(value);
+			autoLockMinutes = value;
+			autoLockMsg =
+				value === 0
+					? 'Auto-bloqueo por inactividad desactivado.'
+					: `El contenedor se bloqueará tras ${value} min de inactividad.`;
+		} catch (err) {
+			autoLockErr = err instanceof Error ? err.message : 'No se pudo guardar el auto-bloqueo.';
+		}
+	}
+
+	async function handleToggleLockOnMinimize(e: Event) {
+		const checked = (e.currentTarget as HTMLInputElement).checked;
+		savingTrayLock = true;
+		autoLockMsg = null;
+		autoLockErr = null;
+		try {
+			await reminderManager.updateDesktopResidentSettings({
+				lockOnMinimizeToTray: checked,
+			});
+			autoLockMsg = checked
+				? 'Los contenedores se bloquearán automáticamente al minimizar o cerrar a la bandeja.'
+				: 'Los contenedores permanecerán en su estado actual al minimizar.';
+		} catch (err) {
+			autoLockErr = err instanceof Error ? err.message : 'No se pudo actualizar la opción.';
+		} finally {
+			savingTrayLock = false;
+		}
+	}
 
 	onMount(async () => {
 		bioAvailable = await isBiometricPlatformAvailable();
@@ -116,6 +169,40 @@
 		</header>
 
 		<div class="modal-body">
+			<section class="card-section">
+				<div class="section-head">
+					<h4>⏱️ Bloqueo automático</h4>
+					<span class="badge active">Ctrl+Shift+L</span>
+				</div>
+				<label class="field">
+					<span>Bloquear este contenedor por inactividad</span>
+					<select value={String(autoLockMinutes)} onchange={handleAutoLockChange}>
+						{#each AUTO_LOCK_OPTIONS as opt}
+							<option value={String(opt.value)}>{opt.label}</option>
+						{/each}
+					</select>
+				</label>
+				{#if desktopMode}
+					<label class="checkbox-row">
+						<input
+							type="checkbox"
+							checked={reminderManager.desktopSettings.lockOnMinimizeToTray}
+							disabled={savingTrayLock}
+							onchange={handleToggleLockOnMinimize} />
+						<span>Bloquear automáticamente al minimizar o cerrar a la bandeja (Windows)</span>
+					</label>
+				{/if}
+				<p class="hint">
+					Atajo rápido: presioná <strong>Ctrl+Shift+L</strong> en cualquier momento para bloquear el contenedor activo al instante.
+				</p>
+				{#if autoLockErr}
+					<div class="msg err" role="alert">{autoLockErr}</div>
+				{/if}
+				{#if autoLockMsg}
+					<div class="msg ok" role="status">{autoLockMsg}</div>
+				{/if}
+			</section>
+
 			<p class="intro-note">
 				🔐 Configuración <strong>exclusiva de esta instalación</strong> (nunca se sincroniza a Google Drive). Tu clave maestra sigue siendo la llave principal y siempre podés usarla como respaldo.
 			</p>
@@ -366,7 +453,8 @@
 		color: var(--fg-secondary);
 	}
 
-	.field input {
+	.field input,
+	.field select {
 		padding: 0.45rem 0.6rem;
 		border-radius: 6px;
 		border: 1px solid var(--border-subtle, var(--border));

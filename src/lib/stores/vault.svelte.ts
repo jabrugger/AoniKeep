@@ -339,6 +339,21 @@ export class VaultStore {
 		}
 	}
 
+	async setAutoLockMinutes(minutes: number): Promise<void> {
+		if (!this.vaultMeta || this.status !== 'unlocked') {
+			throw new Error('Desbloqueá el contenedor para cambiar el tiempo de auto-bloqueo.');
+		}
+		const normalized = Number.isFinite(minutes) ? Math.max(0, Math.floor(minutes)) : 15;
+		const updated: VaultMeta = {
+			...this.vaultMeta,
+			autoLockMinutes: normalized,
+			updatedAt: Date.now(),
+		};
+		await this.db.putVaultMeta(updated);
+		this.vaultMeta = updated;
+		this.resetAutoLock();
+	}
+
 	private resetAutoLock(): void {
 		this.clearAutoLock();
 		const mins = this.vaultMeta?.autoLockMinutes ?? 15;

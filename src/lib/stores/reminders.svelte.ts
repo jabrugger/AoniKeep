@@ -27,6 +27,7 @@ export interface FiredReminderAlert {
 export interface DesktopResidentSettings {
 	startMinimizedWithWindows: boolean;
 	keepInTrayOnClose: boolean;
+	lockOnMinimizeToTray: boolean;
 }
 
 export type WebNotificationPermission = 'default' | 'granted' | 'denied' | 'unsupported';
@@ -70,6 +71,7 @@ export class ReminderManager {
 	desktopSettings = $state<DesktopResidentSettings>({
 		startMinimizedWithWindows: false,
 		keepInTrayOnClose: true,
+		lockOnMinimizeToTray: false,
 	});
 	desktopSettingsLoaded = $state(false);
 
@@ -317,6 +319,7 @@ export class ReminderManager {
 		const saved = await invoke<DesktopResidentSettings>('set_desktop_resident_settings', {
 			startMinimizedWithWindows: next.startMinimizedWithWindows,
 			keepInTrayOnClose: next.keepInTrayOnClose,
+			lockOnMinimizeToTray: next.lockOnMinimizeToTray,
 		});
 		this.desktopSettings = saved;
 		this.desktopSettingsLoaded = true;

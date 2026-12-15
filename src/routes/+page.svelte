@@ -168,8 +168,34 @@
 				e.preventDefault();
 				flushPendingSave();
 				globalSearchOpen = true;
+			} else if (
+				containers.activeVault?.status === 'unlocked' &&
+				mod &&
+				e.shiftKey &&
+				e.key.toLowerCase() === 'l'
+			) {
+				e.preventDefault();
+				void flushPendingSave().finally(() => {
+					containers.activeVault?.lock();
+				});
 			}
 		};
+
+		let unlistenTrayLock: (() => void) | null = null;
+		if ('__TAURI_INTERNALS__' in window) {
+			void import('@tauri-apps/api/event')
+				.then(({ listen }) =>
+					listen('aonikeep://lock-all', () => {
+						void flushPendingSave().finally(() => {
+							containers.lockAll();
+						});
+					}),
+				)
+				.then((unlisten) => {
+					unlistenTrayLock = unlisten;
+				})
+				.catch(() => {});
+		}
 		window.addEventListener('pointerdown', onActivity, { passive: true });
 		window.addEventListener('keydown', onActivity, { passive: true });
 		window.addEventListener('keydown', onGlobalKeyDown);
@@ -180,6 +206,7 @@
 			window.removeEventListener('pagehide', onPageHide);
 			window.removeEventListener('beforeunload', onPageHide);
 			clearInterval(autoSyncTimer);
+			unlistenTrayLock?.();
 			cleanupReminders();
 			cleanupLock();
 			cleanupNet();
@@ -508,7 +535,7 @@
 							<button
 								type="button"
 								class="top-btn"
-								title="Bloquear este contenedor"
+								title="Bloquear este contenedor (Ctrl+Shift+L)"
 								onclick={async () => {
 									await flushPendingSave();
 									activeVault.lock();
