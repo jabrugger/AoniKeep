@@ -1,15 +1,46 @@
 <script lang="ts">
+	import { syncManager } from '../stores/sync.svelte.js';
 	import type { VaultStore } from '../stores/vault.svelte.js';
 	import type { SortMode } from '../types.js';
 
 	interface Props {
 		vault: VaultStore;
+		containerId?: string;
 		containerName?: string;
 		containerIcon?: string;
 		onselect?: () => void;
+		onforcesync?: () => Promise<void> | void;
+		onopensync?: () => void;
 	}
 
-	let { vault, containerName = 'AoniKeep', containerIcon = '🌲', onselect }: Props = $props();
+	let {
+		vault,
+		containerId = '',
+		containerName = 'AoniKeep',
+		containerIcon = '🌲',
+		onselect,
+		onforcesync,
+		onopensync,
+	}: Props = $props();
+
+	const syncStatus = $derived(containerId ? syncManager.getStatus(containerId) : 'idle');
+	const syncConnected = $derived(containerId ? syncManager.isConnected(containerId) : false);
+	const syncExpired = $derived(containerId ? syncManager.isSessionExpired(containerId) : false);
+	const syncSummary = $derived(containerId ? (syncManager.summaryByContainer[containerId] ?? null) : null);
+	const syncError = $derived(containerId ? (syncManager.errorByContainer[containerId] ?? null) : null);
+	const lastSyncAt = $derived(
+		containerId
+			? (syncSummary?.timestamp ?? syncManager.getConfig(containerId, containerName).lastSyncAt)
+			: null,
+	);
+
+	function formatSyncTime(ts: number | null): string {
+		if (!ts) return 'Nunca';
+		return new Date(ts).toLocaleTimeString('es-AR', {
+			hour: '2-digit',
+			minute: '2-digit',
+		});
+	}
 
 	let draggedId = $state<string | null>(null);
 	let dropTargetId = $state<string | '__root__' | null>(null);
@@ -200,6 +231,68 @@
 			{/if}
 		{/if}
 	</div>
+
+	{#if containerId}
+		<footer class="sync-footer" aria-label="Estado de sincronización">
+			<button
+				type="button"
+				class="sync-status-btn"
+				title={syncError ?? 'Abrir configuración de sincronización'}
+				onclick={() => onopensync?.()}>
+				<span class="sync-state-line">
+					{#if syncStatus === 'syncing'}
+						<span class="dot syncing"></span>
+						<strong>Sincronizando…</strong>
+					{:else if !syncManager.online}
+						<span class="dot offline"></span>
+						<strong>Sin conexión</strong>
+					{:else if syncStatus === 'error'}
+						<span class="dot error"></span>
+						<strong>Error de sync</strong>
+					{:else if syncExpired && !syncConnected}
+						<span class="dot warn"></span>
+						<strong>Sesión vencida</strong>
+					{:else if syncConnected}
+						<span class="dot ok"></span>
+						<strong>Sincronizado</strong>
+					{:else}
+						<span class="dot idle"></span>
+						<strong>Sync sin conectar</strong>
+					{/if}
+				</span>
+				<span class="sync-subline">
+					{#if syncError}
+						{syncError}
+					{:else if syncSummary}
+						Última: {formatSyncTime(lastSyncAt)} · ↑{syncSummary.pushedNodes + (syncSummary.pushedCalendar ?? 0)} ↓{syncSummary.pulledNodes + (syncSummary.pulledCalendar ?? 0)}
+					{:else if lastSyncAt}
+						Última: {formatSyncTime(lastSyncAt)}
+					{:else if syncConnected}
+						Google Drive listo
+					{:else}
+						Configurar Google Drive
+					{/if}
+				</span>
+			</button>
+
+			{#if syncConnected}
+				<button
+					type="button"
+					class="force-sync-btn"
+					disabled={syncStatus === 'syncing' || !syncManager.online}
+					onclick={() => void onforcesync?.()}>
+					{syncStatus === 'syncing' ? '↻ Sincronizando…' : '↻ Sincronizar'}
+				</button>
+			{:else}
+				<button
+					type="button"
+					class="force-sync-btn secondary"
+					onclick={() => onopensync?.()}>
+					{syncExpired ? '☁️ Reconectar' : '☁️ Conectar sync'}
+				</button>
+			{/if}
+		</footer>
+	{/if}
 </aside>
 
 <style>
@@ -255,6 +348,107 @@
 		flex: 1;
 		overflow-y: auto;
 		padding: 6px 4px 16px;
+	}
+
+	.sync-footer {
+		border-top: 1px solid var(--border-subtle);
+		padding: 8px 10px 10px;
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		background: color-mix(in srgb, var(--bg-surface) 35%, var(--bg-sidebar));
+		flex-shrink: 0;
+	}
+
+	.sync-status-btn {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 2px;
+		width: 100%;
+		padding: 4px 6px;
+		border: none;
+		border-radius: 6px;
+		background: transparent;
+		color: var(--fg-primary);
+		cursor: pointer;
+		text-align: left;
+	}
+
+	.sync-status-btn:hover {
+		background: var(--bg-hover);
+	}
+
+	.sync-state-line {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		font-size: 0.8rem;
+	}
+
+	.sync-subline {
+		font-size: 0.72rem;
+		color: var(--fg-secondary);
+		width: 100%;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.dot {
+		width: 8px;
+		height: 8px;
+		border-radius: 999px;
+		flex-shrink: 0;
+	}
+
+	.dot.ok {
+		background: #10b981;
+	}
+
+	.dot.syncing {
+		background: var(--accent, #2563eb);
+	}
+
+	.dot.error {
+		background: #ef4444;
+	}
+
+	.dot.warn {
+		background: #f59e0b;
+	}
+
+	.dot.offline,
+	.dot.idle {
+		background: var(--fg-muted, #94a3b8);
+	}
+
+	.force-sync-btn {
+		width: 100%;
+		padding: 6px 10px;
+		border-radius: 7px;
+		border: 1px solid var(--accent, #2563eb);
+		background: color-mix(in srgb, var(--accent, #2563eb) 14%, var(--bg-surface));
+		color: var(--fg-primary);
+		font-size: 0.8rem;
+		font-weight: 600;
+		cursor: pointer;
+		transition: background 0.12s;
+	}
+
+	.force-sync-btn:hover:not(:disabled) {
+		background: color-mix(in srgb, var(--accent, #2563eb) 24%, var(--bg-surface));
+	}
+
+	.force-sync-btn.secondary {
+		border-color: var(--border-subtle);
+		background: var(--bg-surface);
+		font-weight: 500;
+	}
+
+	.force-sync-btn:disabled {
+		opacity: 0.55;
+		cursor: not-allowed;
 	}
 
 	.empty-tree {

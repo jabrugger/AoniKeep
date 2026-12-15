@@ -322,12 +322,22 @@
 				<div class="sidebar-wrap" class:open={mobileSidebarOpen}>
 					<TreeSidebar
 						vault={activeVault}
+						containerId={activeContainer?.id ?? ''}
 						containerName={activeContainer?.name ?? 'AoniKeep'}
 						containerIcon={activeContainer?.icon ?? '🌲'}
 						onselect={() => {
 							flushPendingSave();
 							activeView = 'notes';
 							mobileSidebarOpen = false;
+						}}
+						onforcesync={async () => {
+							if (!activeContainer || !activeVault || activeVault.status !== 'unlocked') return;
+							await flushPendingSave();
+							await syncManager.syncNow(activeContainer.id, activeContainer.name, activeVault).catch(() => {});
+						}}
+						onopensync={() => {
+							flushPendingSave();
+							syncModalOpen = true;
 						}} />
 				</div>
 
