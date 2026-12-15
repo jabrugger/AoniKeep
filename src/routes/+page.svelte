@@ -6,6 +6,7 @@
 	import ContainerHistoryModal from '../lib/components/ContainerHistoryModal.svelte';
 	import ContainerManagerModal from '../lib/components/ContainerManagerModal.svelte';
 	import ContainerTabBar from '../lib/components/ContainerTabBar.svelte';
+	import DeviceUnlockModal from '../lib/components/DeviceUnlockModal.svelte';
 	import GlobalSearchModal from '../lib/components/GlobalSearchModal.svelte';
 	import NodeHistoryModal from '../lib/components/NodeHistoryModal.svelte';
 	import NodeLinkModal from '../lib/components/NodeLinkModal.svelte';
@@ -37,6 +38,7 @@
 	let syncModalOpen = $state(false);
 	let portabilityOpen = $state(false);
 	let notificationsOpen = $state(false);
+	let deviceUnlockOpen = $state(false);
 	let activeView = $state<'notes' | 'calendar'>('notes');
 	let saveTimer: ReturnType<typeof setTimeout> | null = null;
 	let titleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -136,6 +138,7 @@
 			syncManager.suspendSession(id);
 			if (containers.activeId === id) {
 				syncModalOpen = false;
+				deviceUnlockOpen = false;
 			}
 		});
 
@@ -452,6 +455,16 @@
 							<button
 								type="button"
 								class="top-btn"
+								title="PIN y huella/biometría de este dispositivo"
+								onclick={() => {
+									flushPendingSave();
+									deviceUnlockOpen = true;
+								}}>
+								🔑 Acceso
+							</button>
+							<button
+								type="button"
+								class="top-btn"
 								title="Bloquear este contenedor"
 								onclick={async () => {
 									await flushPendingSave();
@@ -566,6 +579,13 @@
 					vault={activeVault}
 					containerName={activeContainer.name}
 					onclose={() => (portabilityOpen = false)} />
+			{/if}
+
+			{#if deviceUnlockOpen && activeContainer}
+				<DeviceUnlockModal
+					vault={activeVault}
+					containerName={activeContainer.name}
+					onclose={() => (deviceUnlockOpen = false)} />
 			{/if}
 		{/if}
 	</div>

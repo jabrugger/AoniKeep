@@ -1,9 +1,25 @@
 import {
+	clearDeviceBiometricRecord,
+	enrollBiometricUnlock,
+	loadDeviceBiometricRecord,
+	saveDeviceBiometricRecord,
+	unlockVaultWithBiometric,
+} from '../crypto/biometricUnlock.js';
+import {
+	createDevicePinRecord,
 	createVaultMeta,
 	sha256Hex,
+	unlockVaultWithDevicePin,
 	verifyAndUnlockVault,
 	verifyPin,
 } from '../crypto/vaultCrypto.js';
+import {
+	clearDevicePinRecord,
+	loadDevicePinRecord,
+	recordFailedDevicePinAttempt,
+	resetDevicePinFailedAttempts,
+	saveDevicePinRecord,
+} from '../storage/devicePinStorage.js';
 import { VaultDb } from '../storage/vaultDb.js';
 import { syncVault } from '../sync/syncEngine.js';
 import type { SyncAdapter, SyncSummary } from '../sync/types.js';
@@ -46,6 +62,9 @@ export class VaultStore {
 	expandedIds = $state<Set<string>>(new Set());
 	sortMode = $state<SortMode>('manual');
 	unlockedProtectedIds = $state<Set<string>>(new Set());
+	hasDevicePin = $state(false);
+	devicePinRequirePasswordOnRestart = $state(false);
+	hasDeviceBiometric = $state(false);
 	error = $state<string | null>(null);
 
 	private db: VaultDb;
@@ -91,11 +110,28 @@ export class VaultStore {
 		const meta = await this.db.getVaultMeta();
 		if (!meta) {
 			this.vaultMeta = null;
+			this.hasDevicePin = false;
+			this.devicePinRequirePasswordOnRestart = false;
+			this.hasDeviceBiometric = false;
 			this.status = 'uninitialized';
 			return;
 		}
 		this.vaultMeta = meta;
+		this.refreshDevicePinState();
 		this.status = 'locked';
+	}
+
+	refreshDevicePinState(): void {
+		if (!this.vaultMeta) {
+			this.hasDevicePin = false;
+			this.devicePinRequirePasswordOnRestart = false;
+			this.hasDeviceBiometric = false;
+			return;
+		}
+		const rec = loadDevicePinRecord(this.vaultMeta.vaultId);
+		this.hasDevicePin = Boolean(rec);
+		this.devicePinRequirePasswordOnRestart = Boolean(rec?.requirePasswordOnRestart);
+		this.hasDeviceBiometric = Boolean(loadDeviceBiometricRecord(this.vaultMeta.vaultId));
 	}
 
 	async importRemoteVaultMeta(meta: VaultMeta): Promise<void> {
@@ -135,6 +171,84 @@ export class VaultStore {
 		if (!this.vaultMeta) throw new Error('No hay bóveda inicializada');
 		this.error = null;
 		const key = await verifyAndUnlockVault(this.vaultMeta, password);
+		resetDevicePinFailedAttempts(this.vaultMeta.vaultId);
+		await this.finishUnlock(key);
+	}
+
+	async unlockWithPin(pin: string): Promise<void> {
+		if (!this.vaultMeta) throw new Error('No hay bóveda inicializada');
+		this.error = null;
+		const record = loadDevicePinRecord(this.vaultMeta.vaultId);
+		if (!record) {
+			this.refreshDevicePinState();
+			throw new Error('No hay un PIN configurado en este dispositivo. Usá tu clave maestra.');
+		}
+		try {
+			const key = await unlockVaultWithDevicePin(this.vaultMeta, record, pin);
+			resetDevicePinFailedAttempts(this.vaultMeta.vaultId);
+			await this.finishUnlock(key);
+		} catch {
+			const { remainingAttempts, wiped } = recordFailedDevicePinAttempt(this.vaultMeta.vaultId);
+			this.refreshDevicePinState();
+			if (wiped) {
+				throw new Error(
+					'Demasiados intentos fallidos. Se borró el PIN de este dispositivo; ingresá tu clave maestra.',
+				);
+			}
+			throw new Error(
+				`PIN incorrecto. Quedan ${remainingAttempts} intento${remainingAttempts === 1 ? '' : 's'} antes de pedir la clave maestra.`,
+			);
+		}
+	}
+
+	async enableDevicePin(
+		masterPassword: string,
+		pin: string,
+		options?: { requirePasswordOnRestart?: boolean },
+	): Promise<void> {
+		if (!this.vaultMeta || this.status !== 'unlocked') {
+			throw new Error('Desbloqueá el contenedor para configurar el PIN local.');
+		}
+		const record = await createDevicePinRecord(this.vaultMeta, masterPassword, pin, options);
+		saveDevicePinRecord(record);
+		this.refreshDevicePinState();
+	}
+
+	disableDevicePin(): void {
+		if (!this.vaultMeta) return;
+		clearDevicePinRecord(this.vaultMeta.vaultId);
+		this.refreshDevicePinState();
+	}
+
+	async enableDeviceBiometric(masterPassword: string, containerName: string): Promise<void> {
+		if (!this.vaultMeta || this.status !== 'unlocked') {
+			throw new Error('Desbloqueá el contenedor para activar el desbloqueo por huella/biometría.');
+		}
+		const record = await enrollBiometricUnlock(this.vaultMeta, containerName, masterPassword);
+		saveDeviceBiometricRecord(record);
+		this.refreshDevicePinState();
+	}
+
+	disableDeviceBiometric(): void {
+		if (!this.vaultMeta) return;
+		clearDeviceBiometricRecord(this.vaultMeta.vaultId);
+		this.refreshDevicePinState();
+	}
+
+	async unlockWithBiometric(): Promise<void> {
+		if (!this.vaultMeta) throw new Error('No hay bóveda inicializada');
+		this.error = null;
+		const record = loadDeviceBiometricRecord(this.vaultMeta.vaultId);
+		if (!record) {
+			this.refreshDevicePinState();
+			throw new Error('No hay huella/biometría configurada en este dispositivo.');
+		}
+		const key = await unlockVaultWithBiometric(this.vaultMeta, record);
+		resetDevicePinFailedAttempts(this.vaultMeta.vaultId);
+		await this.finishUnlock(key);
+	}
+
+	private async finishUnlock(key: CryptoKey): Promise<void> {
 		const [allMetas, allCalendar] = await Promise.all([
 			this.db.getAllNodeMeta(key),
 			this.db.getAllCalendarItems(key),
@@ -148,6 +262,7 @@ export class VaultStore {
 		this.bodyCache.clear();
 		this.lastSnapshotAt.clear();
 		this.unlockedProtectedIds = new Set();
+		this.refreshDevicePinState();
 		this.status = 'unlocked';
 		this.resetAutoLock();
 

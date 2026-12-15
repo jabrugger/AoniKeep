@@ -314,6 +314,8 @@ export class ContainersStore {
 		if (!entry) return;
 		const store = this.storeMap.get(id);
 		if (store) {
+			store.disableDevicePin();
+			store.disableDeviceBiometric();
 			store.lock();
 		}
 		const db = this.dbFactory(entry.dbName);

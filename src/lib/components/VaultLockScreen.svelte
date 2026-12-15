@@ -18,14 +18,56 @@
 	let password = $state('');
 	let confirmPassword = $state('');
 	let protectedPin = $state('');
+	let devicePin = $state('');
+	let unlockMode = $state<'pin' | 'password'>('password');
 	let busy = $state(false);
+	let bioBusy = $state(false);
 	let errorMsg = $state<string | null>(null);
 
 	const isSetup = $derived(vault.status === 'uninitialized');
 
+	$effect(() => {
+		if (isSetup || !vault.hasDevicePin) {
+			unlockMode = 'password';
+		} else {
+			unlockMode = 'pin';
+		}
+	});
+
+	async function handleBiometricUnlock() {
+		errorMsg = null;
+		bioBusy = true;
+		try {
+			await vault.unlockWithBiometric();
+		} catch (err) {
+			errorMsg =
+				err instanceof Error ? err.message : 'No se pudo desbloquear con huella / biometría.';
+		} finally {
+			bioBusy = false;
+		}
+	}
+
 	async function handleSubmit(e: SubmitEvent) {
 		e.preventDefault();
 		errorMsg = null;
+
+		if (!isSetup && unlockMode === 'pin' && vault.hasDevicePin) {
+			if (devicePin.trim().length === 0) {
+				errorMsg = 'Ingresá tu PIN de este dispositivo.';
+				return;
+			}
+			busy = true;
+			try {
+				await vault.unlockWithPin(devicePin);
+				devicePin = '';
+			} catch (err) {
+				devicePin = '';
+				errorMsg = err instanceof Error ? err.message : 'PIN incorrecto.';
+			} finally {
+				busy = false;
+			}
+			return;
+		}
 
 		if (isSetup && password.length < 8) {
 			errorMsg = 'La clave maestra debe tener al menos 8 caracteres.';
@@ -83,17 +125,41 @@
 			</div>
 		{/if}
 
+		{#if !isSetup && vault.hasDeviceBiometric}
+			<button
+				type="button"
+				class="bio-btn"
+				disabled={busy || bioBusy}
+				onclick={() => void handleBiometricUnlock()}>
+				{bioBusy ? 'Esperando huella / biometría…' : '👆 Desbloquear con huella / biometría'}
+			</button>
+			<div class="divider"><span>o</span></div>
+		{/if}
+
 		<form class="lock-form" onsubmit={handleSubmit}>
-			<label class="field">
-				<span>Clave maestra</span>
-				<input
-					type="password"
-					bind:value={password}
-					autocomplete={isSetup ? 'new-password' : 'current-password'}
-					placeholder="••••••••••••"
-					required
-					disabled={busy} />
-			</label>
+			{#if !isSetup && unlockMode === 'pin' && vault.hasDevicePin}
+				<label class="field">
+					<span>PIN de este dispositivo</span>
+					<input
+						type="password"
+						bind:value={devicePin}
+						autocomplete="off"
+						placeholder="••••"
+						required
+						disabled={busy || bioBusy} />
+				</label>
+			{:else}
+				<label class="field">
+					<span>Clave maestra</span>
+					<input
+						type="password"
+						bind:value={password}
+						autocomplete={isSetup ? 'new-password' : 'current-password'}
+						placeholder="••••••••••••"
+						required
+						disabled={busy || bioBusy} />
+				</label>
+			{/if}
 
 			{#if isSetup}
 				<label class="field">
@@ -122,13 +188,28 @@
 				<p class="error" role="alert">{errorMsg}</p>
 			{/if}
 
-			<button type="submit" class="primary-btn" disabled={busy}>
+			<button type="submit" class="primary-btn" disabled={busy || bioBusy}>
 				{#if busy}
 					{isSetup ? 'Creando bóveda cifrada…' : 'Descifrando bóveda…'}
+				{:else if !isSetup && unlockMode === 'pin' && vault.hasDevicePin}
+					Desbloquear con PIN
 				{:else}
 					{isSetup ? 'Crear bóveda cifrada' : 'Desbloquear'}
 				{/if}
 			</button>
+
+			{#if !isSetup && vault.hasDevicePin}
+				<button
+					type="button"
+					class="mode-switch-btn"
+					disabled={busy || bioBusy}
+					onclick={() => {
+						errorMsg = null;
+						unlockMode = unlockMode === 'pin' ? 'password' : 'pin';
+					}}>
+					{unlockMode === 'pin' ? 'Usar clave maestra' : 'Usar PIN de este dispositivo'}
+				</button>
+			{/if}
 		</form>
 	</section>
 </main>
@@ -185,6 +266,50 @@
 		color: var(--fg-primary);
 		font-size: 0.84rem;
 		line-height: 1.4;
+	}
+
+	.bio-btn {
+		width: 100%;
+		padding: 11px 14px;
+		border-radius: 10px;
+		border: 1px solid color-mix(in srgb, var(--accent, #2563eb) 55%, var(--border-subtle));
+		background: color-mix(in srgb, var(--accent, #2563eb) 14%, var(--bg-surface));
+		color: var(--fg-primary);
+		font-size: 0.92rem;
+		font-weight: 600;
+		cursor: pointer;
+	}
+
+	.bio-btn:disabled {
+		opacity: 0.65;
+		cursor: not-allowed;
+	}
+
+	.divider {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		margin: 14px 0;
+		color: var(--fg-secondary);
+		font-size: 0.78rem;
+	}
+
+	.divider::before,
+	.divider::after {
+		content: '';
+		flex: 1;
+		height: 1px;
+		background: var(--border-subtle);
+	}
+
+	.mode-switch-btn {
+		background: transparent;
+		border: none;
+		color: var(--accent, #2563eb);
+		font-size: 0.84rem;
+		cursor: pointer;
+		padding: 4px;
+		text-align: center;
 	}
 
 	.lock-form {

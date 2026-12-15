@@ -208,3 +208,141 @@ export async function verifyAndUnlockVault(meta: VaultMeta, password: string): P
 		throw new InvalidPasswordError();
 	}
 }
+
+export interface DevicePinRecord {
+	v: 1;
+	vaultId: string;
+	salt: string;
+	iterations: number;
+	wrappedKey: EncryptedEnvelope;
+	requirePasswordOnRestart: boolean;
+	failedAttempts: number;
+	createdAt: number;
+}
+
+export const MAX_DEVICE_PIN_ATTEMPTS = 5;
+
+export async function deriveExtractableVaultKeyBytes(
+	password: string,
+	salt: Uint8Array<ArrayBuffer>,
+	iterations: number,
+): Promise<Uint8Array<ArrayBuffer>> {
+	const subtle = globalThis.crypto.subtle;
+	const baseKey = await subtle.importKey('raw', textEncoder.encode(password), 'PBKDF2', false, [
+		'deriveBits',
+	]);
+	const bits = await subtle.deriveBits(
+		{
+			name: 'PBKDF2',
+			salt,
+			iterations,
+			hash: 'SHA-256',
+		},
+		baseKey,
+		256,
+	);
+	return new Uint8Array(bits);
+}
+
+/**
+ * Verifies the master password and wraps the derived 256-bit vault key with a device-local PIN.
+ * The resulting record is intended for local-only storage (never synced to cloud).
+ */
+export async function createDevicePinRecord(
+	meta: VaultMeta,
+	masterPassword: string,
+	pin: string,
+	options?: { requirePasswordOnRestart?: boolean; pinIterations?: number },
+): Promise<DevicePinRecord> {
+	const trimmedPin = pin.trim();
+	if (trimmedPin.length < 4) {
+		throw new Error('El PIN debe tener al menos 4 caracteres.');
+	}
+
+	const rawVaultKey = await deriveExtractableVaultKeyBytes(
+		masterPassword,
+		base64ToBytes(meta.salt),
+		meta.iterations,
+	);
+	const vaultKey = await globalThis.crypto.subtle.importKey(
+		'raw',
+		rawVaultKey,
+		{ name: 'AES-GCM' },
+		false,
+		['encrypt', 'decrypt'],
+	);
+	try {
+		const payload = await decryptJson<{ sentinel: string; vaultId: string }>(
+			vaultKey,
+			meta.verifier,
+		);
+		if (payload.sentinel !== VERIFIER_SENTINEL || payload.vaultId !== meta.vaultId) {
+			throw new InvalidPasswordError();
+		}
+	} catch (err) {
+		rawVaultKey.fill(0);
+		if (err instanceof InvalidPasswordError) throw err;
+		throw new InvalidPasswordError();
+	}
+
+	const pinSalt = randomBytes(16);
+	const pinIterations = options?.pinIterations ?? PIN_PBKDF2_ITERATIONS;
+	const pinKey = await deriveVaultKey(trimmedPin, pinSalt, pinIterations);
+	const wrappedKey = await encryptJson(pinKey, {
+		k: bytesToBase64(rawVaultKey),
+		vaultId: meta.vaultId,
+	});
+	rawVaultKey.fill(0);
+
+	return {
+		v: 1,
+		vaultId: meta.vaultId,
+		salt: bytesToBase64(pinSalt),
+		iterations: pinIterations,
+		wrappedKey,
+		requirePasswordOnRestart: Boolean(options?.requirePasswordOnRestart),
+		failedAttempts: 0,
+		createdAt: Date.now(),
+	};
+}
+
+/**
+ * Unwraps the local vault key using the device PIN and verifies it against `meta.verifier`.
+ * Returns a non-extractable AES-GCM CryptoKey.
+ */
+export async function unlockVaultWithDevicePin(
+	meta: VaultMeta,
+	record: DevicePinRecord,
+	pin: string,
+): Promise<CryptoKey> {
+	if (record.vaultId !== meta.vaultId) {
+		throw new InvalidPasswordError('El PIN local no corresponde a este contenedor.');
+	}
+	const pinKey = await deriveVaultKey(pin.trim(), base64ToBytes(record.salt), record.iterations);
+	try {
+		const unwrapped = await decryptJson<{ k: string; vaultId: string }>(pinKey, record.wrappedKey);
+		if (unwrapped.vaultId !== meta.vaultId || !unwrapped.k) {
+			throw new InvalidPasswordError('PIN incorrecto.');
+		}
+		const rawVaultKey = base64ToBytes(unwrapped.k);
+		const vaultKey = await globalThis.crypto.subtle.importKey(
+			'raw',
+			rawVaultKey,
+			{ name: 'AES-GCM' },
+			false,
+			['encrypt', 'decrypt'],
+		);
+		rawVaultKey.fill(0);
+		const verifierPayload = await decryptJson<{ sentinel: string; vaultId: string }>(
+			vaultKey,
+			meta.verifier,
+		);
+		if (verifierPayload.sentinel !== VERIFIER_SENTINEL || verifierPayload.vaultId !== meta.vaultId) {
+			throw new InvalidPasswordError('PIN incorrecto.');
+		}
+		return vaultKey;
+	} catch (err) {
+		if (err instanceof InvalidPasswordError) throw err;
+		throw new InvalidPasswordError('PIN incorrecto.');
+	}
+}
