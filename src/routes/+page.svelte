@@ -273,9 +273,42 @@
 		const store = activeVault;
 		const id = store?.selectedNodeId;
 		if (!store || !id) return;
-		if (window.confirm(`¿Eliminar el adjunto "${att.name}"?`)) {
+		if (window.confirm(`¿Eliminar la versión v${att.version ?? 1} de "${att.name}"?`)) {
 			await store.removeAttachment(id, att.id);
 		}
+	}
+
+	async function handleRemoveAttachmentSeries(
+		seriesId: string,
+		latest: AttachmentMeta,
+		versionCount: number,
+	) {
+		const store = activeVault;
+		const id = store?.selectedNodeId;
+		if (!store || !id) return;
+		const msg =
+			versionCount > 1
+				? `¿Eliminar "${latest.name}" y sus ${versionCount} versiones?`
+				: `¿Eliminar el adjunto "${latest.name}"?`;
+		if (window.confirm(msg)) {
+			await store.removeAttachmentSeries(id, seriesId);
+		}
+	}
+
+	async function handleReplaceAttachment(att: AttachmentMeta, file: File) {
+		const store = activeVault;
+		const id = store?.selectedNodeId;
+		if (!store || !id) return;
+		await flushPendingSave();
+		await store.replaceAttachmentVersion(id, att.id, file);
+	}
+
+	async function handleRestoreAttachment(att: AttachmentMeta) {
+		const store = activeVault;
+		const id = store?.selectedNodeId;
+		if (!store || !id) return;
+		await flushPendingSave();
+		await store.restoreAttachmentVersion(id, att.id);
 	}
 
 	function themeIcon() {
@@ -515,7 +548,10 @@
 								attachments={activeVault.selectedAttachments}
 								readOnly={activeVault.selectedNode.isReadOnly}
 								onopen={handleOpenAttachment}
-								onremove={handleRemoveAttachment} />
+								onremove={handleRemoveAttachment}
+								onremoveseries={handleRemoveAttachmentSeries}
+								onreplace={handleReplaceAttachment}
+								onrestore={handleRestoreAttachment} />
 
 							<div class="editor-shell">
 								<input

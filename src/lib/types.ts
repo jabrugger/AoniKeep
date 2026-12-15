@@ -50,6 +50,12 @@ export interface AttachmentMeta {
 	size: number;
 	sha256: string;
 	createdAt: number;
+	/** Logical series ID grouping all versions of an attachment (defaults to `id` for v1) */
+	seriesId?: string;
+	/** Monotonic version number (defaults to 1) */
+	version?: number;
+	/** ID of the immediately preceding version */
+	previousVersionId?: string | null;
 }
 
 export interface StoredNodeMetaRecord {

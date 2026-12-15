@@ -689,6 +689,9 @@ export class VaultStore {
 			sha256: hash,
 			createdAt: Date.now(),
 		};
+		attMeta.seriesId = attMeta.id;
+		attMeta.version = 1;
+		attMeta.previousVersionId = null;
 
 		await this.db.saveAttachment(this.key, attMeta, bytes);
 
@@ -711,6 +714,188 @@ export class VaultStore {
 			this.selectedAttachments = [...this.selectedAttachments, attMeta];
 		}
 		return attMeta;
+	}
+
+	/**
+	 * Uploads a new immutable encrypted version of an existing attachment,
+	 * preserving the previous version in history and updating inline `aonikeep://attachment/` links.
+	 */
+	async replaceAttachmentVersion(
+		nodeId: string,
+		existingAttachmentId: string,
+		file: File,
+	): Promise<AttachmentMeta> {
+		if (!this.key) throw new Error('Bóveda bloqueada');
+		const idx = this.nodes.findIndex((n) => n.id === nodeId);
+		if (idx === -1) throw new Error('Nodo no encontrado');
+		const node = this.nodes[idx];
+		if (node.isReadOnly) throw new Error('El nodo es de solo lectura');
+
+		const nodeAttachments = await this.db.getAttachmentMetasByNode(this.key, nodeId);
+		const existing = nodeAttachments.find((a) => a.id === existingAttachmentId);
+		if (!existing) throw new Error('Adjunto original no encontrado');
+
+		const seriesId = existing.seriesId ?? existing.id;
+		const seriesVersions = nodeAttachments.filter((a) => (a.seriesId ?? a.id) === seriesId);
+		const maxVersion = seriesVersions.reduce((max, a) => Math.max(max, a.version ?? 1), 1);
+
+		const rawBuffer = await file.arrayBuffer();
+		const copyBuf = new ArrayBuffer(rawBuffer.byteLength);
+		const bytes = new Uint8Array(copyBuf);
+		bytes.set(new Uint8Array(rawBuffer));
+		const hash = await sha256Hex(copyBuf);
+
+		const newMeta: AttachmentMeta = {
+			id: globalThis.crypto.randomUUID(),
+			nodeId,
+			name: file.name || existing.name,
+			mimeType: file.type || existing.mimeType || 'application/octet-stream',
+			size: bytes.byteLength,
+			sha256: hash,
+			createdAt: Date.now(),
+			seriesId,
+			version: maxVersion + 1,
+			previousVersionId: existing.id,
+		};
+
+		await this.db.saveAttachment(this.key, newMeta, bytes);
+		const blob = new Blob([bytes], { type: newMeta.mimeType });
+		this.objectUrlCache.set(newMeta.id, URL.createObjectURL(blob));
+
+		const updatedNode: NodeMeta = {
+			...node,
+			attachmentIds: [...node.attachmentIds, newMeta.id],
+			updatedAt: Date.now(),
+			rev: node.rev + 1,
+		};
+		await this.db.saveNodeMeta(this.key, updatedNode);
+		const copy = [...this.nodes];
+		copy[idx] = updatedNode;
+		this.nodes = copy;
+
+		// Update inline `aonikeep://attachment/<oldId>` links in the note body to point to the new version.
+		await this.rewriteAttachmentLinkInBody(nodeId, existing.id, newMeta.id);
+
+		if (this.selectedNodeId === nodeId) {
+			this.selectedAttachments = [...this.selectedAttachments, newMeta];
+		}
+		return newMeta;
+	}
+
+	/**
+	 * Restores an older attachment version as a brand-new latest version (non-destructive).
+	 */
+	async restoreAttachmentVersion(
+		nodeId: string,
+		targetVersionId: string,
+	): Promise<AttachmentMeta> {
+		if (!this.key) throw new Error('Bóveda bloqueada');
+		const idx = this.nodes.findIndex((n) => n.id === nodeId);
+		if (idx === -1) throw new Error('Nodo no encontrado');
+		const node = this.nodes[idx];
+		if (node.isReadOnly) throw new Error('El nodo es de solo lectura');
+
+		const loaded = await this.db.getAttachment(this.key, targetVersionId);
+		if (!loaded) throw new Error('Versión de adjunto no encontrada');
+
+		const nodeAttachments = await this.db.getAttachmentMetasByNode(this.key, nodeId);
+		const seriesId = loaded.meta.seriesId ?? loaded.meta.id;
+		const seriesVersions = nodeAttachments
+			.filter((a) => (a.seriesId ?? a.id) === seriesId)
+			.sort((a, b) => (b.version ?? 1) - (a.version ?? 1) || b.createdAt - a.createdAt);
+		const currentHead = seriesVersions[0];
+		const maxVersion = currentHead?.version ?? 1;
+
+		const restoredMeta: AttachmentMeta = {
+			id: globalThis.crypto.randomUUID(),
+			nodeId,
+			name: loaded.meta.name,
+			mimeType: loaded.meta.mimeType,
+			size: loaded.bytes.byteLength,
+			sha256: loaded.meta.sha256,
+			createdAt: Date.now(),
+			seriesId,
+			version: maxVersion + 1,
+			previousVersionId: currentHead?.id ?? targetVersionId,
+		};
+
+		await this.db.saveAttachment(this.key, restoredMeta, loaded.bytes);
+		const blob = new Blob([loaded.bytes], { type: restoredMeta.mimeType });
+		this.objectUrlCache.set(restoredMeta.id, URL.createObjectURL(blob));
+
+		const updatedNode: NodeMeta = {
+			...node,
+			attachmentIds: [...node.attachmentIds, restoredMeta.id],
+			updatedAt: Date.now(),
+			rev: node.rev + 1,
+		};
+		await this.db.saveNodeMeta(this.key, updatedNode);
+		const copy = [...this.nodes];
+		copy[idx] = updatedNode;
+		this.nodes = copy;
+
+		if (currentHead) {
+			await this.rewriteAttachmentLinkInBody(nodeId, currentHead.id, restoredMeta.id);
+		}
+
+		if (this.selectedNodeId === nodeId) {
+			this.selectedAttachments = [...this.selectedAttachments, restoredMeta];
+		}
+		return restoredMeta;
+	}
+
+	/**
+	 * Deletes all versions belonging to an attachment series.
+	 */
+	async removeAttachmentSeries(nodeId: string, seriesId: string): Promise<void> {
+		if (!this.key) return;
+		const idx = this.nodes.findIndex((n) => n.id === nodeId);
+		if (idx === -1) return;
+		const node = this.nodes[idx];
+		if (node.isReadOnly) return;
+
+		const nodeAttachments = await this.db.getAttachmentMetasByNode(this.key, nodeId);
+		const toDelete = nodeAttachments.filter((a) => (a.seriesId ?? a.id) === seriesId);
+		if (toDelete.length === 0) return;
+
+		const toDeleteIds = new Set(toDelete.map((a) => a.id));
+		for (const att of toDelete) {
+			await this.db.markAttachmentDeleted(att.id);
+			const cachedUrl = this.objectUrlCache.get(att.id);
+			if (cachedUrl) {
+				URL.revokeObjectURL(cachedUrl);
+				this.objectUrlCache.delete(att.id);
+			}
+		}
+
+		const updatedNode: NodeMeta = {
+			...node,
+			attachmentIds: node.attachmentIds.filter((id) => !toDeleteIds.has(id)),
+			updatedAt: Date.now(),
+			rev: node.rev + 1,
+		};
+		await this.db.saveNodeMeta(this.key, updatedNode);
+		const copy = [...this.nodes];
+		copy[idx] = updatedNode;
+		this.nodes = copy;
+
+		if (this.selectedNodeId === nodeId) {
+			this.selectedAttachments = this.selectedAttachments.filter((a) => !toDeleteIds.has(a.id));
+		}
+	}
+
+	private async rewriteAttachmentLinkInBody(
+		nodeId: string,
+		oldAttachmentId: string,
+		newAttachmentId: string,
+	): Promise<void> {
+		if (!this.key) return;
+		const body = await this.db.getNodeBody(this.key, nodeId);
+		if (!body) return;
+		const oldRef = `aonikeep://attachment/${oldAttachmentId}`;
+		if (!body.content.includes(oldRef)) return;
+		const newRef = `aonikeep://attachment/${newAttachmentId}`;
+		await this.saveNodeContent(nodeId, body.content.replaceAll(oldRef, newRef));
 	}
 
 	async getAttachmentObjectUrl(attachmentId: string): Promise<string | null> {
