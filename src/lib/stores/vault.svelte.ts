@@ -5,6 +5,7 @@ import {
 	saveDeviceBiometricRecord,
 	unlockVaultWithBiometric,
 } from '../crypto/biometricUnlock.js';
+import { clearClipboardSecret } from '../crypto/secretsCrypto.js';
 import {
 	assertSafePbkdf2Iterations,
 	assertVaultFormatCompatible,
@@ -44,6 +45,7 @@ import type {
 	NodeMeta,
 	NodeRevision,
 	RevisionReason,
+	SecretField,
 	SortMode,
 	VaultMeta,
 } from '../types.js';
@@ -349,6 +351,7 @@ export class VaultStore {
 	lock(): void {
 		this.clearAutoLock();
 		this.revokeAllObjectUrls();
+		void clearClipboardSecret();
 		this.key = null;
 		this.nodes = [];
 		this.deletedNodes = [];
@@ -601,6 +604,52 @@ export class VaultStore {
 		const node = this.nodes.find((n) => n.id === id);
 		if (!node || !node.tags?.length) return;
 		await this.updateNodeMeta(id, { tags: node.tags.filter((t) => t !== tag) });
+	}
+
+	async saveNodeSecrets(id: string, secrets: SecretField[]): Promise<void> {
+		const key = this.key;
+		if (!key) return;
+		const node = this.nodes.find((n) => n.id === id);
+		if (!node || node.isReadOnly) return;
+		if (node.isProtected && !this.unlockedProtectedIds.has(id)) return;
+
+		const run = async () => {
+			const now = Date.now();
+			const prevBody = this.bodyCache.get(id) ?? (await this.db.getNodeBody(key, id));
+			const nextRev = Math.max(node.rev, prevBody?.rev ?? 0) + 1;
+			const nextBody: NodeBody = {
+				...(prevBody ?? {}),
+				id,
+				content: prevBody?.content ?? '',
+				secrets: secrets.map((s) => ({ ...s })),
+				updatedAt: now,
+				rev: nextRev,
+			};
+			await this.db.saveNodeBody(key, nextBody);
+
+			const idx = this.nodes.findIndex((n) => n.id === id);
+			if (idx !== -1) {
+				const updatedMeta: NodeMeta = {
+					...this.nodes[idx],
+					updatedAt: now,
+					rev: nextRev,
+				};
+				await this.db.saveNodeMeta(key, updatedMeta);
+				if (this.key === key) {
+					const copy = [...this.nodes];
+					copy[idx] = updatedMeta;
+					this.nodes = copy;
+				}
+			}
+
+			if (this.key !== key) return;
+			this.putBodyCache(nextBody);
+			if (this.selectedNodeId === id) {
+				this.selectedBody = nextBody;
+			}
+		};
+
+		await this.trackWrite(run());
 	}
 
 	async saveNodeContent(id: string, content: string): Promise<void> {

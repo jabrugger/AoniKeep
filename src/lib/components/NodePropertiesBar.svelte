@@ -6,7 +6,13 @@
 		vault,
 		node,
 		onopenhistory,
-	}: { vault: VaultStore; node: NodeMeta; onopenhistory?: () => void } = $props();
+		onaddsecret,
+	}: {
+		vault: VaultStore;
+		node: NodeMeta;
+		onopenhistory?: () => void;
+		onaddsecret?: () => void;
+	} = $props();
 
 	let showStyleMenu = $state(false);
 	let tagInput = $state('');
@@ -101,6 +107,12 @@
 			class="pill warn"
 			onclick={() => vault.relockProtectedNode(node.id)}>
 			Ocultar ahora
+		</button>
+	{/if}
+
+	{#if onaddsecret && !isProtectedLocked && !node.isReadOnly}
+		<button type="button" class="pill" title="Agregar campo secreto o código 2FA (TOTP)" onclick={onaddsecret}>
+			🔑 + Secreto
 		</button>
 	{/if}
 

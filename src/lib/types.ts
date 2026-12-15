@@ -39,9 +39,19 @@ export interface NodeMeta {
 	rev: number;
 }
 
+export type SecretFieldKind = 'text' | 'password' | 'totp';
+
+export interface SecretField {
+	id: string;
+	label: string;
+	kind: SecretFieldKind;
+	value: string;
+}
+
 export interface NodeBody {
 	id: string;
 	content: string;
+	secrets?: SecretField[];
 	updatedAt: number;
 	rev: number;
 }

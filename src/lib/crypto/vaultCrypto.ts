@@ -8,7 +8,7 @@ export const SUPPORTED_VAULT_VERSION = 1;
  * Bump this integer whenever a release introduces new container metadata/structures
  * that older app versions would miss or fail to display.
  */
-export const CURRENT_VAULT_FORMAT_VERSION = 2;
+export const CURRENT_VAULT_FORMAT_VERSION = 3;
 const LEGACY_PIN_PBKDF2_ITERATIONS = 100_000;
 const PIN_PBKDF2_ITERATIONS = 600_000;
 const VERIFIER_SENTINEL = 'AONIKEEP_VAULT_V1';

@@ -15,6 +15,7 @@
 	import PortabilityModal from '../lib/components/PortabilityModal.svelte';
 	import ProtectedGate from '../lib/components/ProtectedGate.svelte';
 	import QuickJumpModal, { type QuickJumpActionId } from '../lib/components/QuickJumpModal.svelte';
+	import SecretFieldsStrip from '../lib/components/SecretFieldsStrip.svelte';
 	import SyncModal from '../lib/components/SyncModal.svelte';
 	import TreeSidebar from '../lib/components/TreeSidebar.svelte';
 	import UpdateDialog from '../lib/components/UpdateDialog.svelte';
@@ -57,6 +58,7 @@
 	let tocOpen = $state(false);
 	let backlinksOpen = $state(true);
 	let backlinks = $state<BacklinkHit[]>([]);
+	let openAddSecretSignal = $state(0);
 	let editorRef = $state<{
 		openFind: (
 			withReplace?: boolean,
@@ -665,6 +667,7 @@
 						<NodePropertiesBar
 							vault={activeVault}
 							node={activeVault.selectedNode}
+							onaddsecret={() => (openAddSecretSignal += 1)}
 							onopenhistory={() => {
 								flushPendingSave();
 								nodeHistoryOpen = true;
@@ -676,6 +679,17 @@
 								nodeId={activeVault.selectedNode.id}
 								title={activeVault.selectedNode.title} />
 						{:else}
+							<SecretFieldsStrip
+								secrets={activeVault.selectedBody?.secrets ?? []}
+								readOnly={activeVault.selectedNode.isReadOnly}
+								openAddSignal={openAddSecretSignal}
+								onsave={async (nextSecrets) => {
+									const id = activeVault.selectedNodeId;
+									if (!id) return;
+									await flushPendingSave();
+									await activeVault.saveNodeSecrets(id, nextSecrets);
+								}} />
+
 							<AttachmentsStrip
 								attachments={activeVault.selectedAttachments}
 								readOnly={activeVault.selectedNode.isReadOnly}
