@@ -37,6 +37,7 @@
 	import '@milkdown/prose/view/style/prosemirror.css';
 	import '@milkdown/prose/tables/style/tables.css';
 
+	import { codeBlockPlugin } from '../editor/codeHighlight.js';
 	import {
 		allMatches,
 		clearTransaction,
@@ -227,6 +228,7 @@
 			.use(cursor)
 			.use(trailing)
 			.use(findPlugin)
+			.use(codeBlockPlugin)
 			.create()
 			.then((created) => {
 				if (destroyed) {
@@ -801,6 +803,55 @@
 		font-family: Consolas, 'Cascadia Code', monospace;
 	}
 
+	.wysiwyg-surface :global(.milkdown .code-block-wrap) {
+		margin: 0.8em 0;
+		border: 1px solid var(--border-subtle);
+		border-radius: 8px;
+		overflow: hidden;
+		background: var(--bg-sidebar);
+	}
+
+	.wysiwyg-surface :global(.milkdown .code-block-bar) {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 5px 10px;
+		border-bottom: 1px solid var(--border-subtle);
+		background: color-mix(in srgb, var(--bg-elevated) 60%, var(--bg-sidebar));
+		user-select: none;
+	}
+
+	.wysiwyg-surface :global(.milkdown .code-lang-select) {
+		border: 1px solid var(--border-subtle);
+		border-radius: 5px;
+		background: var(--bg-surface);
+		color: var(--fg-secondary);
+		font-size: 0.74rem;
+		padding: 2px 6px;
+		cursor: pointer;
+	}
+
+	.wysiwyg-surface :global(.milkdown .code-copy-btn) {
+		border: 1px solid var(--border-subtle);
+		border-radius: 5px;
+		background: var(--bg-surface);
+		color: var(--fg-primary);
+		font-size: 0.74rem;
+		padding: 2px 8px;
+		cursor: pointer;
+	}
+
+	.wysiwyg-surface :global(.milkdown .code-copy-btn:hover) {
+		background: var(--bg-hover);
+	}
+
+	.wysiwyg-surface :global(.milkdown .code-block-wrap pre) {
+		margin: 0;
+		border: none;
+		border-radius: 0;
+	}
+
 	.wysiwyg-surface :global(.milkdown pre) {
 		margin: 0.8em 0;
 		padding: 12px 14px;
@@ -813,6 +864,38 @@
 	.wysiwyg-surface :global(.milkdown pre code) {
 		padding: 0;
 		background: transparent;
+		font-size: 0.88em;
+		line-height: 1.55;
+	}
+
+	.wysiwyg-surface :global(.milkdown .tok-comment) {
+		color: var(--fg-muted, #64748b);
+		font-style: italic;
+	}
+
+	.wysiwyg-surface :global(.milkdown .tok-keyword) {
+		color: #c084fc;
+		font-weight: 600;
+	}
+
+	.wysiwyg-surface :global(.milkdown .tok-string) {
+		color: #10b981;
+	}
+
+	.wysiwyg-surface :global(.milkdown .tok-number) {
+		color: #f59e0b;
+	}
+
+	.wysiwyg-surface :global(.milkdown .tok-function) {
+		color: #38bdf8;
+	}
+
+	.wysiwyg-surface :global(.milkdown .tok-type) {
+		color: #fb7185;
+	}
+
+	.wysiwyg-surface :global(.milkdown .tok-property) {
+		color: #60a5fa;
 	}
 
 	.wysiwyg-surface :global(.milkdown hr) {
