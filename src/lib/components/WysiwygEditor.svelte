@@ -328,6 +328,15 @@
 		});
 	}
 
+	export function scrollToHeading(headingIndex: number) {
+		withView((view) => {
+			const headings = view.dom.querySelectorAll<HTMLElement>('h1, h2, h3, h4');
+			const target = headings[headingIndex];
+			if (!target) return;
+			target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+		});
+	}
+
 	function closeFind() {
 		findOpen = false;
 		withView((view) => view.dispatch(clearTransaction(view.state)));

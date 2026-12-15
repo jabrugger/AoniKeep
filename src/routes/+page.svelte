@@ -21,6 +21,11 @@
 	import VaultLockScreen from '../lib/components/VaultLockScreen.svelte';
 	import WelcomeWizard from '../lib/components/WelcomeWizard.svelte';
 	import WysiwygEditor from '../lib/components/WysiwygEditor.svelte';
+	import {
+		extractHeadings,
+		type BacklinkHit,
+		type TocHeading,
+	} from '../lib/editor/outlineAndBacklinks.js';
 	import type { GlobalSearchHit } from '../lib/search/globalSearch.js';
 	import { containers } from '../lib/stores/containers.svelte.js';
 	import { reminderManager } from '../lib/stores/reminders.svelte.js';
@@ -48,17 +53,45 @@
 	let pendingTitle: { store: VaultStore; id: string; title: string } | null = null;
 	let draftTitle = $state('');
 	let lastTitleKey = '';
+	let tocOpen = $state(false);
+	let backlinksOpen = $state(true);
+	let backlinks = $state<BacklinkHit[]>([]);
 	let editorRef = $state<{
 		openFind: (
 			withReplace?: boolean,
 			preset?: { query: string; matchCase?: boolean; wholeWord?: boolean; useRegex?: boolean },
 		) => void;
+		scrollToHeading: (headingIndex: number) => void;
 	}>();
 
 	let nodeLinkResolver = $state<((node: NodeMeta | null) => void) | null>(null);
 
 	const activeVault = $derived(containers.activeVault);
 	const activeContainer = $derived(containers.activeContainer);
+	const tocHeadings = $derived<TocHeading[]>(
+		activeVault && !activeVault.isSelectedProtectedLocked
+			? extractHeadings(activeVault.selectedBody?.content ?? '')
+			: [],
+	);
+
+	$effect(() => {
+		const store = activeVault;
+		const nodeId = store?.selectedNodeId ?? null;
+		// Track node rev changes so backlinks refresh when another note is edited
+		const revSignature = store?.nodes.map((n) => `${n.id}:${n.rev}`).join('|') ?? '';
+		void revSignature;
+		if (!store || store.status !== 'unlocked' || !nodeId || store.isSelectedProtectedLocked) {
+			backlinks = [];
+			return;
+		}
+		let cancelled = false;
+		void store.getBacklinks(nodeId).then((hits) => {
+			if (!cancelled) backlinks = hits;
+		});
+		return () => {
+			cancelled = true;
+		};
+	});
 
 	$effect(() => {
 		const key = `${containers.activeId ?? ''}:${activeVault?.selectedNodeId ?? ''}`;
@@ -624,13 +657,45 @@
 								onrestore={handleRestoreAttachment} />
 
 							<div class="editor-shell">
-								<input
-									class="title-input"
-									type="text"
-									value={draftTitle}
-									readonly={activeVault.selectedNode.isReadOnly}
-									placeholder="Título de la nota"
-									oninput={(e) => onTitleInput(e.currentTarget.value)} />
+								<div class="title-row">
+									<input
+										class="title-input"
+										type="text"
+										value={draftTitle}
+										readonly={activeVault.selectedNode.isReadOnly}
+										placeholder="Título de la nota"
+										oninput={(e) => onTitleInput(e.currentTarget.value)} />
+									{#if tocHeadings.length > 0}
+										<button
+											type="button"
+											class="toc-toggle-btn"
+											class:active={tocOpen}
+											title="Tabla de contenidos (encabezados)"
+											onclick={() => (tocOpen = !tocOpen)}>
+											📑 Índice ({tocHeadings.length})
+										</button>
+									{/if}
+								</div>
+
+								{#if tocOpen && tocHeadings.length > 0}
+									<nav class="toc-panel" aria-label="Tabla de contenidos">
+										<div class="toc-header">
+											<span>Tabla de contenidos</span>
+											<button type="button" class="toc-close" onclick={() => (tocOpen = false)}>×</button>
+										</div>
+										<div class="toc-items">
+											{#each tocHeadings as h (h.index)}
+												<button
+													type="button"
+													class="toc-item"
+													style:padding-left={`${(h.level - 1) * 14 + 8}px`}
+													onclick={() => editorRef?.scrollToHeading(h.index)}>
+													{h.text}
+												</button>
+											{/each}
+										</div>
+									</nav>
+								{/if}
 
 								{#if activeVault.loadingBody}
 									<p class="loading-note">Descifrando nota…</p>
@@ -645,6 +710,32 @@
 										onrequestnodelink={requestNodeLink}
 										onuploadfile={handleUploadFile}
 										onresolveattachment={(attId) => activeVault.getAttachmentObjectUrl(attId)} />
+								{/if}
+
+								{#if backlinks.length > 0}
+									<section class="backlinks-panel" aria-label="Notas que enlazan a esta">
+										<button
+											type="button"
+											class="backlinks-toggle"
+											onclick={() => (backlinksOpen = !backlinksOpen)}>
+											<span>{backlinksOpen ? '▾' : '▸'} 🔗 Enlazada desde ({backlinks.length})</span>
+										</button>
+										{#if backlinksOpen}
+											<div class="backlinks-list">
+												{#each backlinks as hit (hit.node.id)}
+													<button
+														type="button"
+														class="backlink-item"
+														onclick={() => void openInternalNode(hit.node.id)}>
+														<strong>{hit.node.icon ?? '📄'} {hit.node.title || 'Sin título'}</strong>
+														{#if hit.snippet}
+															<small>{hit.snippet}</small>
+														{/if}
+													</button>
+												{/each}
+											</div>
+										{/if}
+									</section>
 								{/if}
 							</div>
 						{/if}
@@ -880,17 +971,152 @@
 		padding: 16px 24px 0;
 	}
 
+	.title-row {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		border-bottom: 1px solid var(--border-subtle);
+		margin-bottom: 4px;
+	}
+
 	.title-input {
-		width: 100%;
+		flex: 1;
+		min-width: 0;
 		border: none;
 		background: transparent;
 		font-size: 1.6rem;
 		font-weight: 700;
 		color: var(--fg-primary);
 		padding: 4px 0 10px;
-		border-bottom: 1px solid var(--border-subtle);
-		margin-bottom: 4px;
 		outline: none;
+	}
+
+	.toc-toggle-btn {
+		flex-shrink: 0;
+		padding: 4px 9px;
+		border-radius: 6px;
+		border: 1px solid var(--border-subtle);
+		background: var(--bg-sidebar);
+		color: var(--fg-secondary);
+		font-size: 0.76rem;
+		cursor: pointer;
+	}
+
+	.toc-toggle-btn.active {
+		border-color: var(--accent, #2563eb);
+		color: var(--accent, #2563eb);
+	}
+
+	.toc-panel {
+		margin: 6px 0 8px;
+		padding: 8px 10px;
+		border-radius: 8px;
+		border: 1px solid var(--border-subtle);
+		background: var(--bg-sidebar);
+		max-height: 200px;
+		overflow-y: auto;
+	}
+
+	.toc-header {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		font-size: 0.74rem;
+		font-weight: 600;
+		text-transform: uppercase;
+		color: var(--fg-secondary);
+		margin-bottom: 4px;
+	}
+
+	.toc-close {
+		border: none;
+		background: transparent;
+		color: var(--fg-secondary);
+		cursor: pointer;
+		font-size: 1rem;
+	}
+
+	.toc-items {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+	}
+
+	.toc-item {
+		border: none;
+		background: transparent;
+		color: var(--fg-primary);
+		font-size: 0.82rem;
+		text-align: left;
+		padding: 3px 8px;
+		border-radius: 5px;
+		cursor: pointer;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.toc-item:hover {
+		background: var(--bg-hover);
+		color: var(--accent, #2563eb);
+	}
+
+	.backlinks-panel {
+		border-top: 1px solid var(--border-subtle);
+		padding: 8px 0 12px;
+		margin-top: 6px;
+		flex-shrink: 0;
+	}
+
+	.backlinks-toggle {
+		border: none;
+		background: transparent;
+		color: var(--fg-secondary);
+		font-size: 0.8rem;
+		font-weight: 600;
+		cursor: pointer;
+		padding: 2px 0;
+	}
+
+	.backlinks-list {
+		margin-top: 6px;
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		max-height: 150px;
+		overflow-y: auto;
+	}
+
+	.backlink-item {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 2px;
+		width: 100%;
+		padding: 6px 10px;
+		border-radius: 7px;
+		border: 1px solid var(--border-subtle);
+		background: var(--bg-sidebar);
+		color: var(--fg-primary);
+		text-align: left;
+		cursor: pointer;
+	}
+
+	.backlink-item:hover {
+		background: var(--bg-hover);
+	}
+
+	.backlink-item strong {
+		font-size: 0.82rem;
+	}
+
+	.backlink-item small {
+		font-size: 0.74rem;
+		color: var(--fg-secondary);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		max-width: 100%;
 	}
 
 	.loading-note {

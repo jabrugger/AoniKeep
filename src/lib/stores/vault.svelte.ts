@@ -34,6 +34,7 @@ import {
 	type FlatTreeItem,
 } from '../tree/treeUtils.js';
 import { computeReminderAt } from '../calendar/calendarUtils.js';
+import { findBacklinks, type BacklinkHit } from '../editor/outlineAndBacklinks.js';
 import type {
 	AttachmentMeta,
 	CalendarItem,
@@ -1064,6 +1065,12 @@ export class VaultStore {
 		}
 
 		return map;
+	}
+
+	async getBacklinks(targetNodeId: string): Promise<BacklinkHit[]> {
+		if (!this.key || !targetNodeId) return [];
+		const bodies = await this.getSearchableBodies();
+		return findBacklinks(targetNodeId, this.nodes, bodies);
 	}
 
 	/**
