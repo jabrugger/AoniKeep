@@ -1,4 +1,11 @@
-import { base64ToBytes, bytesToBase64, decryptJson, encryptJson } from '../crypto/vaultCrypto.js';
+import {
+	assertVaultFormatCompatible,
+	base64ToBytes,
+	bytesToBase64,
+	CURRENT_VAULT_FORMAT_VERSION,
+	decryptJson,
+	encryptJson,
+} from '../crypto/vaultCrypto.js';
 import type { VaultDb } from '../storage/vaultDb.js';
 import type {
 	CalendarItem,
@@ -132,6 +139,7 @@ export async function syncVault(
 	if (!localVaultMeta) {
 		throw new Error('No hay bóveda inicializada en este contenedor.');
 	}
+	assertVaultFormatCompatible(localVaultMeta);
 
 	const syncedNodeRevs: Record<string, number> = { ...prevSyncedRevs };
 	const syncedFileEtags: Record<string, string> = { ...(options?.prevSyncedEtags ?? {}) };
@@ -149,24 +157,42 @@ export async function syncVault(
 	if (!remoteVaultRaw) {
 		const sanitizedMeta: VaultMeta = {
 			...localVaultMeta,
+			formatVersion: Math.max(localVaultMeta.formatVersion ?? 1, CURRENT_VAULT_FORMAT_VERSION),
 			protectedPinSalt: null,
 			protectedPinHash: null,
 		};
 		await adapter.putText(VAULT_META_PATH, JSON.stringify(sanitizedMeta));
 	} else {
 		const remoteVault = JSON.parse(remoteVaultRaw) as VaultMeta;
+		assertVaultFormatCompatible(remoteVault);
 		if (remoteVault.vaultId !== localVaultMeta.vaultId) {
 			throw new Error(
 				'La carpeta remota pertenece a otro contenedor (vaultId distinto). Usá una carpeta separada por contenedor.',
 			);
 		}
-		if (remoteVault.protectedPinHash || remoteVault.protectedPinSalt) {
+		const targetFormatVersion = Math.max(
+			localVaultMeta.formatVersion ?? 1,
+			remoteVault.formatVersion ?? 1,
+			CURRENT_VAULT_FORMAT_VERSION,
+		);
+		const needsRemoteUpdate =
+			Boolean(remoteVault.protectedPinHash || remoteVault.protectedPinSalt) ||
+			(remoteVault.formatVersion ?? 1) < targetFormatVersion;
+		if (needsRemoteUpdate) {
 			const cleaned: VaultMeta = {
 				...remoteVault,
+				formatVersion: targetFormatVersion,
 				protectedPinSalt: null,
 				protectedPinHash: null,
 			};
 			await adapter.putText(VAULT_META_PATH, JSON.stringify(cleaned));
+		}
+		if ((localVaultMeta.formatVersion ?? 1) < targetFormatVersion) {
+			await db.putVaultMeta({
+				...localVaultMeta,
+				formatVersion: targetFormatVersion,
+				updatedAt: Date.now(),
+			});
 		}
 	}
 

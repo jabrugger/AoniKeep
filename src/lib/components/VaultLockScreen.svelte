@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { updateStore } from '../stores/update.svelte.js';
 	import type { VaultStore } from '../stores/vault.svelte.js';
 
 	interface Props {
@@ -117,6 +118,15 @@
 			</p>
 		</header>
 
+		{#if vault.upgradeRequiredError}
+			<div class="upgrade-banner" role="alert">
+				<strong>⬆️ Actualización de AoniKeep requerida</strong>
+				<p>{vault.upgradeRequiredError}</p>
+				<button type="button" class="primary-btn" onclick={() => void updateStore.openDialog()}>
+					Buscar actualización
+				</button>
+			</div>
+		{:else}
 		{#if !isSetup && pendingNotificationsCount > 0}
 			<div class="pending-notif-banner" role="status">
 				🔔 {pendingNotificationsCount === 1
@@ -211,6 +221,7 @@
 				</button>
 			{/if}
 		</form>
+		{/if}
 	</section>
 </main>
 
@@ -266,6 +277,24 @@
 		color: var(--fg-primary);
 		font-size: 0.84rem;
 		line-height: 1.4;
+	}
+
+	.upgrade-banner {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		padding: 14px;
+		border-radius: 10px;
+		border: 1px solid #f59e0b;
+		background: color-mix(in srgb, #f59e0b 12%, var(--bg-surface));
+		color: var(--fg-primary);
+		font-size: 0.86rem;
+		line-height: 1.45;
+	}
+
+	.upgrade-banner p {
+		margin: 0;
+		color: var(--fg-secondary);
 	}
 
 	.bio-btn {

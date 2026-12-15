@@ -1,6 +1,14 @@
+import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
+import { VaultDb } from '../storage/vaultDb.js';
+import { VaultStore } from '../stores/vault.svelte.js';
+import { syncVault } from '../sync/syncEngine.js';
+import type { SyncAdapter } from '../sync/types.js';
 import {
+	assertVaultFormatCompatible,
+	CURRENT_VAULT_FORMAT_VERSION,
 	InvalidPasswordError,
+	VaultVersionMismatchError,
 	createVaultMeta,
 	decryptBytes,
 	decryptJson,
@@ -63,5 +71,40 @@ describe('vaultCrypto', () => {
 		expect(
 			await verifyPin('0000', meta.protectedPinSalt!, meta.protectedPinHash!, meta.protectedPinIterations),
 		).toBe(false);
+	});
+
+	it('rejects opening or syncing a container whose formatVersion is newer than this app', async () => {
+		const { meta, key } = await createVaultMeta('master-pass', { iterations: 1000 });
+		expect(() => assertVaultFormatCompatible(meta)).not.toThrow();
+
+		const futureMeta = { ...meta, formatVersion: CURRENT_VAULT_FORMAT_VERSION + 5 };
+		expect(() => assertVaultFormatCompatible(futureMeta)).toThrow(VaultVersionMismatchError);
+
+		// Local VaultStore refuses to unlock a newer-format container and sets upgradeRequiredError
+		const db = new VaultDb(`ver-guard-${crypto.randomUUID()}`);
+		await db.putVaultMeta(futureMeta);
+		const store = new VaultStore(db);
+		await store.init();
+		expect(store.upgradeRequiredError).toMatch(/Actualizá AoniKeep/i);
+		await expect(store.unlock('master-pass')).rejects.toThrow(VaultVersionMismatchError);
+
+		// SyncEngine refuses to sync against a remote vault with a newer formatVersion
+		const localDb = new VaultDb(`ver-sync-${crypto.randomUUID()}`);
+		await localDb.putVaultMeta(meta);
+		const mockAdapter: SyncAdapter = {
+			kind: 'memory',
+			isConnected: () => true,
+			listFiles: async () => [],
+			getText: async (path) => (path === 'vault.meta.json' ? JSON.stringify(futureMeta) : null),
+			putText: async () => {
+				throw new Error('Should not write when remote format is newer');
+			},
+			getBytes: async () => null,
+			putBytes: async () => {},
+			deleteFile: async () => {},
+		};
+		await expect(syncVault(localDb, key, mockAdapter, {})).rejects.toThrow(
+			VaultVersionMismatchError,
+		);
 	});
 });

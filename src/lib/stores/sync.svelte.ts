@@ -1,3 +1,4 @@
+import { assertVaultFormatCompatible } from '../crypto/vaultCrypto.js';
 import {
 	connectGoogleDriveOAuth,
 	disconnectGoogleDriveOAuth,
@@ -319,9 +320,10 @@ export class SyncManager {
 			);
 		}
 		const vaultMeta = JSON.parse(raw) as VaultMeta;
-		if (vaultMeta.version !== 1 || !vaultMeta.vaultId || !vaultMeta.salt || !vaultMeta.verifier) {
+		if (!vaultMeta.vaultId || !vaultMeta.salt || !vaultMeta.verifier) {
 			throw new Error('El archivo vault.meta.json remoto no es válido.');
 		}
+		assertVaultFormatCompatible(vaultMeta);
 		return { vaultMeta, session };
 	}
 

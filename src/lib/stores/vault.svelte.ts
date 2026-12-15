@@ -6,8 +6,10 @@ import {
 	unlockVaultWithBiometric,
 } from '../crypto/biometricUnlock.js';
 import {
+	assertVaultFormatCompatible,
 	createDevicePinRecord,
 	createVaultMeta,
+	CURRENT_VAULT_FORMAT_VERSION,
 	sha256Hex,
 	unlockVaultWithDevicePin,
 	verifyAndUnlockVault,
@@ -65,6 +67,7 @@ export class VaultStore {
 	hasDevicePin = $state(false);
 	devicePinRequirePasswordOnRestart = $state(false);
 	hasDeviceBiometric = $state(false);
+	upgradeRequiredError = $state<string | null>(null);
 	error = $state<string | null>(null);
 
 	private db: VaultDb;
@@ -113,10 +116,18 @@ export class VaultStore {
 			this.hasDevicePin = false;
 			this.devicePinRequirePasswordOnRestart = false;
 			this.hasDeviceBiometric = false;
+			this.upgradeRequiredError = null;
 			this.status = 'uninitialized';
 			return;
 		}
 		this.vaultMeta = meta;
+		try {
+			assertVaultFormatCompatible(meta);
+			this.upgradeRequiredError = null;
+		} catch (err) {
+			this.upgradeRequiredError =
+				err instanceof Error ? err.message : 'Actualizá AoniKeep para abrir este contenedor.';
+		}
 		this.refreshDevicePinState();
 		this.status = 'locked';
 	}
@@ -135,8 +146,10 @@ export class VaultStore {
 	}
 
 	async importRemoteVaultMeta(meta: VaultMeta): Promise<void> {
+		assertVaultFormatCompatible(meta);
 		await this.db.putVaultMeta(meta);
 		this.vaultMeta = meta;
+		this.upgradeRequiredError = null;
 		this.status = 'locked';
 	}
 
@@ -169,6 +182,7 @@ export class VaultStore {
 
 	async unlock(password: string): Promise<void> {
 		if (!this.vaultMeta) throw new Error('No hay bóveda inicializada');
+		assertVaultFormatCompatible(this.vaultMeta);
 		this.error = null;
 		const key = await verifyAndUnlockVault(this.vaultMeta, password);
 		resetDevicePinFailedAttempts(this.vaultMeta.vaultId);
@@ -177,6 +191,7 @@ export class VaultStore {
 
 	async unlockWithPin(pin: string): Promise<void> {
 		if (!this.vaultMeta) throw new Error('No hay bóveda inicializada');
+		assertVaultFormatCompatible(this.vaultMeta);
 		this.error = null;
 		const record = loadDevicePinRecord(this.vaultMeta.vaultId);
 		if (!record) {
@@ -237,6 +252,7 @@ export class VaultStore {
 
 	async unlockWithBiometric(): Promise<void> {
 		if (!this.vaultMeta) throw new Error('No hay bóveda inicializada');
+		assertVaultFormatCompatible(this.vaultMeta);
 		this.error = null;
 		const record = loadDeviceBiometricRecord(this.vaultMeta.vaultId);
 		if (!record) {
@@ -249,6 +265,16 @@ export class VaultStore {
 	}
 
 	private async finishUnlock(key: CryptoKey): Promise<void> {
+		if (this.vaultMeta && (this.vaultMeta.formatVersion ?? 1) < CURRENT_VAULT_FORMAT_VERSION) {
+			const upgradedMeta: VaultMeta = {
+				...this.vaultMeta,
+				formatVersion: CURRENT_VAULT_FORMAT_VERSION,
+				updatedAt: Date.now(),
+			};
+			await this.db.putVaultMeta(upgradedMeta);
+			this.vaultMeta = upgradedMeta;
+		}
+		this.upgradeRequiredError = null;
 		const [allMetas, allCalendar] = await Promise.all([
 			this.db.getAllNodeMeta(key),
 			this.db.getAllCalendarItems(key),
@@ -551,6 +577,7 @@ export class VaultStore {
 
 			const nextRev = Math.max(node.rev, prevBody?.rev ?? 0) + 1;
 			const nextBody: NodeBody = {
+				...(prevBody ?? {}),
 				id,
 				content,
 				updatedAt: now,

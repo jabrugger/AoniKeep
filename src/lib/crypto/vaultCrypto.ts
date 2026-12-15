@@ -1,6 +1,12 @@
 import type { EncryptedEnvelope, VaultMeta } from '../types.js';
 
 export const DEFAULT_PBKDF2_ITERATIONS = 600_000;
+export const SUPPORTED_VAULT_VERSION = 1;
+/**
+ * Bump this integer whenever a release introduces new container metadata/structures
+ * that older app versions would miss or fail to display.
+ */
+export const CURRENT_VAULT_FORMAT_VERSION = 1;
 const LEGACY_PIN_PBKDF2_ITERATIONS = 100_000;
 const PIN_PBKDF2_ITERATIONS = 600_000;
 const VERIFIER_SENTINEL = 'AONIKEEP_VAULT_V1';
@@ -12,6 +18,31 @@ export class InvalidPasswordError extends Error {
 	constructor(message = 'Clave maestra incorrecta') {
 		super(message);
 		this.name = 'InvalidPasswordError';
+	}
+}
+
+export class VaultVersionMismatchError extends Error {
+	readonly requiredVersion: number;
+	readonly supportedVersion: number;
+
+	constructor(requiredVersion: number, supportedVersion: number, message?: string) {
+		super(
+			message ??
+				`Este contenedor requiere un formato más nuevo (v${requiredVersion}) que esta versión de AoniKeep (soporta hasta v${supportedVersion}). Actualizá AoniKeep en este equipo para abrirlo y sincronizarlo sin perder información.`,
+		);
+		this.name = 'VaultVersionMismatchError';
+		this.requiredVersion = requiredVersion;
+		this.supportedVersion = supportedVersion;
+	}
+}
+
+export function assertVaultFormatCompatible(meta: Pick<VaultMeta, 'version' | 'formatVersion'>): void {
+	if (typeof meta.version === 'number' && meta.version > SUPPORTED_VAULT_VERSION) {
+		throw new VaultVersionMismatchError(meta.version, SUPPORTED_VAULT_VERSION);
+	}
+	const fmt = meta.formatVersion ?? 1;
+	if (typeof fmt === 'number' && fmt > CURRENT_VAULT_FORMAT_VERSION) {
+		throw new VaultVersionMismatchError(fmt, CURRENT_VAULT_FORMAT_VERSION);
 	}
 }
 
@@ -179,6 +210,7 @@ export async function createVaultMeta(
 	const now = Date.now();
 	const meta: VaultMeta = {
 		version: 1,
+		formatVersion: CURRENT_VAULT_FORMAT_VERSION,
 		vaultId,
 		salt: bytesToBase64(salt),
 		iterations,
