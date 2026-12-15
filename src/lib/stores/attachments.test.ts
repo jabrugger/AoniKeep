@@ -60,4 +60,22 @@ describe('Attachment versioning in VaultStore', () => {
 		await vault.removeAttachmentSeries(node.id, v1.seriesId!);
 		expect(vault.selectedAttachments).toHaveLength(0);
 	});
+
+	it('revokes attachment object URLs on relockProtectedNode and blocks access while locked', async () => {
+		const db = new VaultDb(`att-prot-${crypto.randomUUID()}`);
+		const vault = new VaultStore(db);
+		await vault.createVault('clave-prot-123', { protectedPin: '4321' });
+		const node = await vault.createNode(null, 'Documentos privados');
+		await vault.selectNode(node.id);
+		await vault.updateNodeMeta(node.id, { isProtected: true });
+
+		const att = await vault.addAttachment(node.id, makeFile('dni.png', 'png-bytes', 'image/png'));
+		const urlWhileUnlocked = await vault.getAttachmentObjectUrl(att.id);
+		expect(urlWhileUnlocked).toBeTruthy();
+
+		// Relocking protected node must revoke URL and deny future getAttachmentObjectUrl
+		vault.relockProtectedNode(node.id);
+		expect(URL.revokeObjectURL).toHaveBeenCalledWith(urlWhileUnlocked);
+		expect(await vault.getAttachmentObjectUrl(att.id)).toBeNull();
+	});
 });

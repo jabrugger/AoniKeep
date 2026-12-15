@@ -21,6 +21,7 @@
 	import VaultLockScreen from '../lib/components/VaultLockScreen.svelte';
 	import WelcomeWizard from '../lib/components/WelcomeWizard.svelte';
 	import WysiwygEditor from '../lib/components/WysiwygEditor.svelte';
+	import { isSafeInlinePreviewMime } from '../lib/editor/links.js';
 	import {
 		extractHeadings,
 		type BacklinkHit,
@@ -334,11 +335,39 @@
 		return store.addAttachment(id, file);
 	}
 
+	function triggerBlobDownload(url: string, filename: string) {
+		const a = document.createElement('a');
+		a.href = url;
+		a.download = filename || 'adjunto';
+		a.rel = 'noopener noreferrer';
+		document.body.appendChild(a);
+		a.click();
+		a.remove();
+	}
+
 	async function handleOpenAttachment(att: AttachmentMeta) {
 		const store = activeVault;
 		if (!store) return;
 		const url = await store.getAttachmentObjectUrl(att.id);
-		if (url) window.open(url, '_blank', 'noopener,noreferrer');
+		if (!url) return;
+		if (isSafeInlinePreviewMime(att.mimeType)) {
+			window.open(url, '_blank', 'noopener,noreferrer');
+		} else {
+			triggerBlobDownload(url, att.name);
+		}
+	}
+
+	async function handleOpenAttachmentById(attachmentId: string) {
+		const store = activeVault;
+		if (!store) return;
+		const att = store.selectedAttachments.find((a) => a.id === attachmentId);
+		const url = await store.getAttachmentObjectUrl(attachmentId);
+		if (!url) return;
+		if (att && isSafeInlinePreviewMime(att.mimeType)) {
+			window.open(url, '_blank', 'noopener,noreferrer');
+		} else {
+			triggerBlobDownload(url, att?.name ?? 'adjunto');
+		}
 	}
 
 	async function handleRemoveAttachment(att: AttachmentMeta) {
@@ -709,7 +738,8 @@
 										onopennode={(targetId) => void openInternalNode(targetId)}
 										onrequestnodelink={requestNodeLink}
 										onuploadfile={handleUploadFile}
-										onresolveattachment={(attId) => activeVault.getAttachmentObjectUrl(attId)} />
+										onresolveattachment={(attId) => activeVault.getAttachmentObjectUrl(attId)}
+										onopenattachment={(attId) => void handleOpenAttachmentById(attId)} />
 								{/if}
 
 								{#if backlinks.length > 0}

@@ -68,6 +68,7 @@
 		onrequestnodelink: () => Promise<NodeMeta | null>;
 		onuploadfile: (file: File) => Promise<AttachmentMeta | null>;
 		onresolveattachment: (attachmentId: string) => Promise<string | null>;
+		onopenattachment?: (attachmentId: string) => Promise<void> | void;
 	}
 
 	let {
@@ -79,6 +80,7 @@
 		onrequestnodelink,
 		onuploadfile,
 		onresolveattachment,
+		onopenattachment,
 	}: Props = $props();
 
 	let container = $state<HTMLDivElement>();
@@ -452,29 +454,35 @@
 		const anchor = target?.closest('a');
 		if (!anchor) return;
 		const href = anchor.getAttribute('href');
+		// Always prevent default navigation on anchor clicks inside the editor so unsafe schemes (e.g. javascript:) can never execute.
+		e.preventDefault();
 		if (!href) return;
 
 		const targetNodeId = parseNodeLink(href);
 		if (targetNodeId) {
-			e.preventDefault();
 			onopennode(targetNodeId);
 			return;
 		}
 
 		const attId = parseAttachmentLink(href);
 		if (attId) {
-			e.preventDefault();
-			void onresolveattachment(attId).then((url) => {
-				if (url) window.open(url, '_blank', 'noopener,noreferrer');
-			});
+			if (onopenattachment) {
+				void onopenattachment(attId);
+			} else {
+				void onresolveattachment(attId).then((url) => {
+					if (!url) return;
+					const dl = document.createElement('a');
+					dl.href = url;
+					dl.download = 'adjunto';
+					dl.rel = 'noopener noreferrer';
+					dl.click();
+				});
+			}
 			return;
 		}
 
-		if (e.ctrlKey || e.metaKey || readOnly) {
-			e.preventDefault();
-			if (isSafeExternalUrl(href)) {
-				window.open(href, '_blank', 'noopener,noreferrer');
-			}
+		if ((e.ctrlKey || e.metaKey || readOnly) && isSafeExternalUrl(href)) {
+			window.open(href, '_blank', 'noopener,noreferrer');
 		}
 	}
 

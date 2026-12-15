@@ -1,6 +1,8 @@
 import type { EncryptedEnvelope, VaultMeta } from '../types.js';
 
 export const DEFAULT_PBKDF2_ITERATIONS = 600_000;
+export const MIN_REMOTE_PBKDF2_ITERATIONS = 100_000;
+export const MAX_REMOTE_PBKDF2_ITERATIONS = 2_000_000;
 export const SUPPORTED_VAULT_VERSION = 1;
 /**
  * Bump this integer whenever a release introduces new container metadata/structures
@@ -43,6 +45,18 @@ export function assertVaultFormatCompatible(meta: Pick<VaultMeta, 'version' | 'f
 	const fmt = meta.formatVersion ?? 1;
 	if (typeof fmt === 'number' && fmt > CURRENT_VAULT_FORMAT_VERSION) {
 		throw new VaultVersionMismatchError(fmt, CURRENT_VAULT_FORMAT_VERSION);
+	}
+}
+
+export function assertSafePbkdf2Iterations(iterations: number): void {
+	if (
+		!Number.isInteger(iterations) ||
+		iterations < MIN_REMOTE_PBKDF2_ITERATIONS ||
+		iterations > MAX_REMOTE_PBKDF2_ITERATIONS
+	) {
+		throw new Error(
+			`Número de iteraciones PBKDF2 fuera de rango seguro (${MIN_REMOTE_PBKDF2_ITERATIONS}–${MAX_REMOTE_PBKDF2_ITERATIONS}).`,
+		);
 	}
 }
 

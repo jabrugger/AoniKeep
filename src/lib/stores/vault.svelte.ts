@@ -6,6 +6,7 @@ import {
 	unlockVaultWithBiometric,
 } from '../crypto/biometricUnlock.js';
 import {
+	assertSafePbkdf2Iterations,
 	assertVaultFormatCompatible,
 	createDevicePinRecord,
 	createVaultMeta,
@@ -169,6 +170,7 @@ export class VaultStore {
 
 	async importRemoteVaultMeta(meta: VaultMeta): Promise<void> {
 		assertVaultFormatCompatible(meta);
+		assertSafePbkdf2Iterations(meta.iterations);
 		await this.db.putVaultMeta(meta);
 		this.vaultMeta = meta;
 		this.upgradeRequiredError = null;
@@ -448,15 +450,20 @@ export class VaultStore {
 	}
 
 	private async loadSelectedAttachments(id: string): Promise<void> {
-		if (!this.key) return;
-		const metas = await this.db.getAttachmentMetasByNode(this.key, id);
+		const key = this.key;
+		if (!key) return;
+		const metas = await this.db.getAttachmentMetasByNode(key, id);
+		if (this.key !== key) return;
+		const node = this.nodes.find((n) => n.id === id);
+		if (node?.isProtected && !this.unlockedProtectedIds.has(id)) return;
 		if (this.selectedNodeId === id) {
 			this.selectedAttachments = metas.sort((a, b) => a.createdAt - b.createdAt);
 		}
 	}
 
 	private async loadSelectedBody(id: string): Promise<void> {
-		if (!this.key) return;
+		const key = this.key;
+		if (!key) return;
 		const cached = this.bodyCache.get(id);
 		if (cached) {
 			this.selectedBody = cached;
@@ -464,7 +471,11 @@ export class VaultStore {
 		}
 		this.loadingBody = true;
 		try {
-			const loaded = await this.db.getNodeBody(this.key, id);
+			const loaded = await this.db.getNodeBody(key, id);
+			// Re-verify vault key and protected-node unlock state after async decrypt
+			if (this.key !== key) return;
+			const node = this.nodes.find((n) => n.id === id);
+			if (node?.isProtected && !this.unlockedProtectedIds.has(id)) return;
 			const body: NodeBody = loaded ?? { id, content: '', updatedAt: Date.now(), rev: 1 };
 			this.putBodyCache(body);
 			if (this.selectedNodeId === id) {
@@ -753,6 +764,16 @@ export class VaultStore {
 		next.delete(id);
 		this.unlockedProtectedIds = next;
 		this.bodyCache.delete(id);
+		const node = this.nodes.find((n) => n.id === id);
+		if (node) {
+			for (const attId of node.attachmentIds) {
+				const url = this.objectUrlCache.get(attId);
+				if (url) {
+					URL.revokeObjectURL(url);
+					this.objectUrlCache.delete(attId);
+				}
+			}
+		}
 		if (this.selectedNodeId === id) {
 			this.selectedBody = null;
 			this.selectedAttachments = [];
@@ -991,11 +1012,20 @@ export class VaultStore {
 	}
 
 	async getAttachmentObjectUrl(attachmentId: string): Promise<string | null> {
+		const key = this.key;
+		if (!key) return null;
+		const owningNode = this.nodes.find((n) => n.attachmentIds.includes(attachmentId));
+		if (owningNode?.isProtected && !this.unlockedProtectedIds.has(owningNode.id)) {
+			return null;
+		}
 		const cached = this.objectUrlCache.get(attachmentId);
 		if (cached) return cached;
-		if (!this.key) return null;
-		const loaded = await this.db.getAttachment(this.key, attachmentId);
-		if (!loaded) return null;
+		const loaded = await this.db.getAttachment(key, attachmentId);
+		if (!loaded || this.key !== key) return null;
+		const metaOwner = this.nodes.find((n) => n.id === loaded.meta.nodeId);
+		if (metaOwner?.isProtected && !this.unlockedProtectedIds.has(metaOwner.id)) {
+			return null;
+		}
 		const blob = new Blob([loaded.bytes], { type: loaded.meta.mimeType });
 		const url = URL.createObjectURL(blob);
 		this.objectUrlCache.set(attachmentId, url);

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	formatFileSize,
 	isSafeExternalUrl,
+	isSafeInlinePreviewMime,
 	makeAttachmentLink,
 	makeNodeLink,
 	parseAttachmentLink,
@@ -39,5 +40,15 @@ describe('editor links helpers', () => {
 		expect(isSafeExternalUrl('data:text/html,<script>alert(1)</script>')).toBe(false);
 		expect(isSafeExternalUrl('vbscript:msgbox(1)')).toBe(false);
 		expect(isSafeExternalUrl('')).toBe(false);
+	});
+
+	it('blocks scriptable MIME types from same-origin inline blob preview', () => {
+		expect(isSafeInlinePreviewMime('image/png')).toBe(true);
+		expect(isSafeInlinePreviewMime('application/pdf')).toBe(true);
+		expect(isSafeInlinePreviewMime('text/plain; charset=utf-8')).toBe(true);
+		expect(isSafeInlinePreviewMime('text/html')).toBe(false);
+		expect(isSafeInlinePreviewMime('image/svg+xml')).toBe(false);
+		expect(isSafeInlinePreviewMime('application/xhtml+xml')).toBe(false);
+		expect(isSafeInlinePreviewMime('text/javascript')).toBe(false);
 	});
 });

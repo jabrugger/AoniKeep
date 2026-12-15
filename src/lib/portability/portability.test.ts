@@ -183,7 +183,7 @@ describe('portability (backup, importers & exporters)', () => {
 					bytes: attBytes,
 				},
 			],
-			1000,
+			100_000,
 		);
 
 		const parsed = await parseAoniKeepBackup(raw, 'backup-pass-123');

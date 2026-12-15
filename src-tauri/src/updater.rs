@@ -145,6 +145,9 @@ pub async fn download_and_install_update(app: AppHandle, latest_tag: String) -> 
     if parse_version_triple(&latest_tag).is_none() {
         return Err("Etiqueta de versión inválida.".to_string());
     }
+    if !is_version_newer(&latest_tag, CURRENT_VERSION) {
+        return Err("La versión solicitada no es más nueva que la instalada.".to_string());
+    }
 
     let installer_name = installer_filename_for_tag(&latest_tag);
     let sums_url = format!("{}/releases/download/{}/SHA256SUMS.txt", REPO_URL, latest_tag);

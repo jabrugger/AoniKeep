@@ -37,6 +37,27 @@ export function isSafeExternalUrl(href: string | null | undefined): boolean {
 	}
 }
 
+const SAFE_INLINE_PREVIEW_MIMES = new Set([
+	'image/png',
+	'image/jpeg',
+	'image/webp',
+	'image/gif',
+	'image/avif',
+	'application/pdf',
+	'text/plain',
+]);
+
+/**
+ * Returns true only for MIME types that cannot execute active scripts when opened in a same-origin blob: tab.
+ * Files like text/html, image/svg+xml, application/xhtml+xml, etc. must be downloaded instead.
+ */
+export function isSafeInlinePreviewMime(mimeType: string | null | undefined): boolean {
+	if (!mimeType) return false;
+	const normalized = mimeType.split(';')[0].trim().toLowerCase();
+	if (SAFE_INLINE_PREVIEW_MIMES.has(normalized)) return true;
+	return normalized.startsWith('audio/') || normalized.startsWith('video/');
+}
+
 export function formatFileSize(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`;
 	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;

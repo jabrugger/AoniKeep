@@ -8,6 +8,7 @@ import {
 } from '../crypto/vaultCrypto.js';
 import type { VaultDb } from '../storage/vaultDb.js';
 import type {
+	AttachmentMeta,
 	CalendarItem,
 	NodeBody,
 	NodeMeta,
@@ -70,6 +71,9 @@ async function parseAndVerifyRemoteBundle(
 	}
 	if (Boolean(meta.purged) !== Boolean(bundle.purged)) {
 		throw new Error(`Integridad remota comprometida: bandera purged manipulada en nodo ${expectedNodeId}.`);
+	}
+	if (Boolean(meta.deletedAt !== null || meta.purged) !== Boolean(bundle.deleted)) {
+		throw new Error(`Integridad remota comprometida: bandera deleted manipulada en nodo ${expectedNodeId}.`);
 	}
 	return bundle;
 }
@@ -693,6 +697,14 @@ export async function syncVault(
 			const raw = await adapter.getText(path);
 			if (!raw) continue;
 			const bundle = JSON.parse(raw) as RemoteAttachmentBundle;
+			const verifiedAttMeta = await decryptJson<AttachmentMeta>(key, bundle.metaEnvelope);
+			if (
+				bundle.id !== blobId ||
+				verifiedAttMeta.id !== blobId ||
+				verifiedAttMeta.nodeId !== bundle.nodeId
+			) {
+				throw new Error(`Integridad remota comprometida en adjunto ${blobId}.`);
+			}
 
 			if (bundle.deleted) {
 				if (!localRec || !localRec.deleted) {

@@ -1,4 +1,5 @@
 import {
+	assertSafePbkdf2Iterations,
 	base64ToBytes,
 	bytesToBase64,
 	DEFAULT_PBKDF2_ITERATIONS,
@@ -146,11 +147,9 @@ export async function parseAoniKeepBackup(
 	if (!file.salt || !file.envelope) {
 		throw new Error('Backup cifrado incompleto.');
 	}
-	const key = await deriveVaultKey(
-		password,
-		base64ToBytes(file.salt),
-		file.iterations ?? DEFAULT_PBKDF2_ITERATIONS,
-	);
+	const iterations = file.iterations ?? DEFAULT_PBKDF2_ITERATIONS;
+	assertSafePbkdf2Iterations(iterations);
+	const key = await deriveVaultKey(password, base64ToBytes(file.salt), iterations);
 	try {
 		return await decryptJson<AoniKeepBackupPayload>(key, file.envelope);
 	} catch {
