@@ -30,6 +30,7 @@ export interface NodeMeta {
 	isReadOnly: boolean;
 	isProtected: boolean;
 	isPinned?: boolean;
+	isArchived?: boolean;
 	tags?: string[];
 	attachmentIds: string[];
 	createdAt: number;

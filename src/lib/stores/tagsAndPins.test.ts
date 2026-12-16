@@ -46,5 +46,16 @@ describe('Tags and Pinned Favorites in VaultStore', () => {
 			{ tag: 'finanzas', count: 1 },
 			{ tag: 'trabajo-urgente', count: 1 },
 		]);
+
+		// Archive n1 -> hidden from visibleTree and pinnedNodes, listed in archivedNodes
+		await vault.toggleArchiveNode(n1.id);
+		expect(vault.archivedNodes.map((n) => n.id)).toEqual([n1.id]);
+		expect(vault.visibleTree.some((item) => item.node.id === n1.id)).toBe(false);
+		expect(vault.pinnedNodes.some((n) => n.id === n1.id)).toBe(false);
+
+		// Unarchive -> returns to visibleTree
+		await vault.toggleArchiveNode(n1.id);
+		expect(vault.archivedNodes).toHaveLength(0);
+		expect(vault.visibleTree.some((item) => item.node.id === n1.id)).toBe(true);
 	});
 });

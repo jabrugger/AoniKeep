@@ -29,6 +29,11 @@
 		await vault.togglePinNode(node.id);
 	}
 
+	async function toggleArchive() {
+		if (isProtectedLocked) return;
+		await vault.toggleArchiveNode(node.id);
+	}
+
 	async function commitTagInput() {
 		if (isProtectedLocked || node.isReadOnly) return;
 		const val = tagInput.trim();
@@ -80,6 +85,16 @@
 		title={node.isPinned ? 'Quitar de favoritos' : 'Fijar en favoritos'}
 		onclick={togglePin}>
 		{node.isPinned ? '⭐ Fijada' : '☆ Fijar'}
+	</button>
+
+	<button
+		type="button"
+		class="pill"
+		class:active={Boolean(node.isArchived)}
+		disabled={isProtectedLocked}
+		title={node.isArchived ? 'Restaurar al árbol activo' : 'Archivar nota (ocultar del árbol activo)'}
+		onclick={toggleArchive}>
+		📦 {node.isArchived ? 'Archivada' : 'Archivar'}
 	</button>
 
 	<button

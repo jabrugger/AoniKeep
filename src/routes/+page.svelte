@@ -59,6 +59,7 @@
 	let backlinksOpen = $state(true);
 	let backlinks = $state<BacklinkHit[]>([]);
 	let openAddSecretSignal = $state(0);
+	let focusMode = $state(false);
 	let editorRef = $state<{
 		openFind: (
 			withReplace?: boolean,
@@ -76,6 +77,19 @@
 			? extractHeadings(activeVault.selectedBody?.content ?? '')
 			: [],
 	);
+
+	const textStats = $derived.by(() => {
+		const raw = activeVault?.selectedBody?.content ?? '';
+		const plain = raw
+			.replace(/```[\s\S]*?```/g, ' ')
+			.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+			.replace(/[#*_~`>]/g, ' ')
+			.trim();
+		const words = plain ? plain.split(/\s+/).filter(Boolean).length : 0;
+		const chars = raw.length;
+		const minutes = Math.max(1, Math.ceil(words / 200));
+		return { words, chars, minutes };
+	});
 
 	$effect(() => {
 		const store = activeVault;
@@ -178,6 +192,7 @@
 				syncModalOpen = false;
 				deviceUnlockOpen = false;
 				quickJumpOpen = false;
+				focusMode = false;
 			}
 		});
 
@@ -216,6 +231,17 @@
 				e.preventDefault();
 				flushPendingSave();
 				quickJumpOpen = true;
+			} else if (
+				containers.activeVault?.status === 'unlocked' &&
+				mod &&
+				e.shiftKey &&
+				e.key.toLowerCase() === 'm'
+			) {
+				e.preventDefault();
+				if (activeView === 'notes') focusMode = !focusMode;
+			} else if (focusMode && e.key === 'Escape') {
+				e.preventDefault();
+				focusMode = false;
 			} else if (
 				containers.activeVault?.status === 'unlocked' &&
 				mod &&
@@ -448,12 +474,14 @@
 	{:else if containers.containers.length === 0}
 		<WelcomeWizard />
 	{:else}
-		<ContainerTabBar
-			onbeforechange={flushPendingSave}
-			onopenmanager={() => {
-				flushPendingSave();
-				containerManagerOpen = true;
-			}} />
+		{#if !focusMode}
+			<ContainerTabBar
+				onbeforechange={flushPendingSave}
+				onopenmanager={() => {
+					flushPendingSave();
+					containerManagerOpen = true;
+				}} />
+		{/if}
 
 		<div class="app-body">
 			{#if !activeVault || activeVault.status === 'loading'}
@@ -467,38 +495,49 @@
 					? reminderManager.getUnreadCountForContainer(activeContainer.id)
 					: 0} />
 		{:else}
-			<div class="workspace">
-				{#if mobileSidebarOpen}
-					<button
-						type="button"
-						class="backdrop"
-						aria-label="Cerrar menú lateral"
-						onclick={() => (mobileSidebarOpen = false)}></button>
+			<div class="workspace" class:focus-mode={focusMode}>
+				{#if !focusMode}
+					{#if mobileSidebarOpen}
+						<button
+							type="button"
+							class="backdrop"
+							aria-label="Cerrar menú lateral"
+							onclick={() => (mobileSidebarOpen = false)}></button>
+					{/if}
+
+					<div class="sidebar-wrap" class:open={mobileSidebarOpen}>
+						<TreeSidebar
+							vault={activeVault}
+							containerId={activeContainer?.id ?? ''}
+							containerName={activeContainer?.name ?? 'AoniKeep'}
+							containerIcon={activeContainer?.icon ?? '🌲'}
+							onselect={() => {
+								flushPendingSave();
+								activeView = 'notes';
+								mobileSidebarOpen = false;
+							}}
+							onforcesync={async () => {
+								if (!activeContainer || !activeVault || activeVault.status !== 'unlocked') return;
+								await flushPendingSave();
+								await syncManager.syncNow(activeContainer.id, activeContainer.name, activeVault).catch(() => {});
+							}}
+							onopensync={() => {
+								flushPendingSave();
+								syncModalOpen = true;
+							}} />
+					</div>
 				{/if}
 
-				<div class="sidebar-wrap" class:open={mobileSidebarOpen}>
-					<TreeSidebar
-						vault={activeVault}
-						containerId={activeContainer?.id ?? ''}
-						containerName={activeContainer?.name ?? 'AoniKeep'}
-						containerIcon={activeContainer?.icon ?? '🌲'}
-						onselect={() => {
-							flushPendingSave();
-							activeView = 'notes';
-							mobileSidebarOpen = false;
-						}}
-						onforcesync={async () => {
-							if (!activeContainer || !activeVault || activeVault.status !== 'unlocked') return;
-							await flushPendingSave();
-							await syncManager.syncNow(activeContainer.id, activeContainer.name, activeVault).catch(() => {});
-						}}
-						onopensync={() => {
-							flushPendingSave();
-							syncModalOpen = true;
-						}} />
-				</div>
-
 				<section class="main-pane">
+					{#if focusMode}
+						<button
+							type="button"
+							class="exit-focus-btn"
+							title="Salir del modo foco (Esc)"
+							onclick={() => (focusMode = false)}>
+							✕ Salir de modo foco (Esc)
+						</button>
+					{:else}
 					<header class="topbar">
 						<button
 							type="button"
@@ -554,6 +593,15 @@
 								onclick={() => (notificationsOpen = true)}>
 								🔔{#if reminderManager.unreadCount > 0} ({reminderManager.unreadCount}){/if}
 							</button>
+							{#if activeView === 'notes' && activeVault.selectedNode}
+								<button
+									type="button"
+									class="top-btn"
+									title="Modo foco sin distracciones (Ctrl+Shift+M)"
+									onclick={() => (focusMode = true)}>
+									⛶ Foco
+								</button>
+							{/if}
 							<button
 								type="button"
 								class="top-btn"
@@ -651,6 +699,7 @@
 							</button>
 						</div>
 					</header>
+					{/if}
 
 					{#if activeView === 'calendar'}
 						<CalendarView
@@ -664,14 +713,16 @@
 							<p>Seleccioná una nota del árbol o creá una nueva.</p>
 						</div>
 					{:else}
-						<NodePropertiesBar
-							vault={activeVault}
-							node={activeVault.selectedNode}
-							onaddsecret={() => (openAddSecretSignal += 1)}
-							onopenhistory={() => {
-								flushPendingSave();
-								nodeHistoryOpen = true;
-							}} />
+						{#if !focusMode}
+							<NodePropertiesBar
+								vault={activeVault}
+								node={activeVault.selectedNode}
+								onaddsecret={() => (openAddSecretSignal += 1)}
+								onopenhistory={() => {
+									flushPendingSave();
+									nodeHistoryOpen = true;
+								}} />
+						{/if}
 
 						{#if activeVault.isSelectedProtectedLocked}
 							<ProtectedGate
@@ -756,7 +807,7 @@
 										onopenattachment={(attId) => void handleOpenAttachmentById(attId)} />
 								{/if}
 
-								{#if backlinks.length > 0}
+								{#if backlinks.length > 0 && !focusMode}
 									<section class="backlinks-panel" aria-label="Notas que enlazan a esta">
 										<button
 											type="button"
@@ -781,6 +832,16 @@
 										{/if}
 									</section>
 								{/if}
+
+								<footer class="editor-stats" aria-label="Estadísticas de la nota">
+									<span>{textStats.words} {textStats.words === 1 ? 'palabra' : 'palabras'}</span>
+									<span>·</span>
+									<span>{textStats.chars} caracteres</span>
+									{#if textStats.words > 0}
+										<span>·</span>
+										<span>~{textStats.minutes} min de lectura</span>
+									{/if}
+								</footer>
 							</div>
 						{/if}
 					{/if}
@@ -1161,6 +1222,38 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 		max-width: 100%;
+	}
+
+	.exit-focus-btn {
+		position: fixed;
+		top: 12px;
+		right: 16px;
+		z-index: 60;
+		padding: 5px 10px;
+		border-radius: 999px;
+		border: 1px solid var(--border-subtle);
+		background: var(--bg-sidebar);
+		color: var(--fg-secondary);
+		font-size: 0.76rem;
+		cursor: pointer;
+		opacity: 0.75;
+		transition: opacity 0.15s;
+	}
+
+	.exit-focus-btn:hover {
+		opacity: 1;
+		color: var(--fg-primary);
+	}
+
+	.editor-stats {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		padding: 5px 2px 8px;
+		border-top: 1px solid var(--border-subtle);
+		font-size: 0.72rem;
+		color: var(--fg-muted, var(--fg-secondary));
+		flex-shrink: 0;
 	}
 
 	.loading-note {

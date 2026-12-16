@@ -86,7 +86,17 @@ export class VaultStore {
 	private lockListeners = new Set<() => void>();
 
 	visibleTree = $derived<FlatTreeItem[]>(
-		flattenVisibleTree(this.nodes, this.expandedIds, this.sortMode),
+		flattenVisibleTree(
+			this.nodes.filter((n) => !n.isArchived),
+			this.expandedIds,
+			this.sortMode,
+		),
+	);
+
+	archivedNodes = $derived<NodeMeta[]>(
+		this.nodes
+			.filter((n) => n.deletedAt === null && Boolean(n.isArchived))
+			.sort((a, b) => b.updatedAt - a.updatedAt),
 	);
 
 	selectedNode = $derived<NodeMeta | null>(
@@ -109,7 +119,7 @@ export class VaultStore {
 
 	pinnedNodes = $derived<NodeMeta[]>(
 		this.nodes
-			.filter((n) => n.deletedAt === null && Boolean(n.isPinned))
+			.filter((n) => n.deletedAt === null && !n.isArchived && Boolean(n.isPinned))
 			.sort((a, b) => a.title.localeCompare(b.title)),
 	);
 
@@ -545,7 +555,10 @@ export class VaultStore {
 	async updateNodeMeta(
 		id: string,
 		patch: Partial<
-			Pick<NodeMeta, 'title' | 'icon' | 'color' | 'isReadOnly' | 'isProtected' | 'isPinned' | 'tags'>
+			Pick<
+				NodeMeta,
+				'title' | 'icon' | 'color' | 'isReadOnly' | 'isProtected' | 'isPinned' | 'isArchived' | 'tags'
+			>
 		>,
 	): Promise<void> {
 		const key = this.key;
@@ -584,6 +597,12 @@ export class VaultStore {
 		const node = this.nodes.find((n) => n.id === id);
 		if (!node) return;
 		await this.updateNodeMeta(id, { isPinned: !node.isPinned });
+	}
+
+	async toggleArchiveNode(id: string): Promise<void> {
+		const node = this.nodes.find((n) => n.id === id);
+		if (!node) return;
+		await this.updateNodeMeta(id, { isArchived: !node.isArchived });
 	}
 
 	async addTagToNode(id: string, rawTag: string): Promise<void> {

@@ -45,6 +45,7 @@
 	let draggedId = $state<string | null>(null);
 	let dropTargetId = $state<string | '__root__' | null>(null);
 	let activeTagFilter = $state<string | null>(null);
+	let showArchived = $state(false);
 
 	const filteredTagNodes = $derived(
 		activeTagFilter
@@ -57,6 +58,9 @@
 	$effect(() => {
 		if (activeTagFilter && !vault.allTags.some((t) => t.tag === activeTagFilter)) {
 			activeTagFilter = null;
+		}
+		if (showArchived && vault.archivedNodes.length === 0) {
+			showArchived = false;
 		}
 	});
 
@@ -155,6 +159,19 @@
 				onclick={cycleSort}>
 				{sortLabel(vault.sortMode)}
 			</button>
+			{#if vault.archivedNodes.length > 0}
+				<button
+					type="button"
+					class="icon-btn"
+					class:active-filter={showArchived}
+					title="Ver notas archivadas"
+					onclick={() => {
+						showArchived = !showArchived;
+						if (showArchived) activeTagFilter = null;
+					}}>
+					📦 {vault.archivedNodes.length}
+				</button>
+			{/if}
 		</div>
 	</div>
 
@@ -180,7 +197,24 @@
 		<div class="tags-filter-section" aria-label="Filtrar por etiqueta">
 			<div class="section-label-row">
 				<span class="section-label">🏷️ Etiquetas</span>
-				{#if activeTagFilter}
+				{#if showArchived}
+			<div class="archive-banner">
+				<span>📦 Notas archivadas ({vault.archivedNodes.length})</span>
+				<button type="button" class="clear-tag-btn" onclick={() => (showArchived = false)}>
+					Volver al árbol
+				</button>
+			</div>
+			{#each vault.archivedNodes as node (node.id)}
+				<button
+					type="button"
+					class="tree-row tag-result-row"
+					class:selected={vault.selectedNodeId === node.id}
+					onclick={() => handleSelect(node.id)}>
+					<span class="node-icon" aria-hidden="true">{node.icon ?? '📦'}</span>
+					<span class="node-title">{node.title || 'Sin título'}</span>
+				</button>
+			{/each}
+		{:else if activeTagFilter}
 					<button type="button" class="clear-tag-btn" onclick={() => (activeTagFilter = null)}>
 						× Quitar
 					</button>
@@ -208,7 +242,24 @@
 		aria-label="Árbol de notas"
 		ondragover={onDragOverRoot}
 		ondrop={onDropOnRoot}>
-		{#if activeTagFilter}
+		{#if showArchived}
+			<div class="archive-banner">
+				<span>📦 Notas archivadas ({vault.archivedNodes.length})</span>
+				<button type="button" class="clear-tag-btn" onclick={() => (showArchived = false)}>
+					Volver al árbol
+				</button>
+			</div>
+			{#each vault.archivedNodes as node (node.id)}
+				<button
+					type="button"
+					class="tree-row tag-result-row"
+					class:selected={vault.selectedNodeId === node.id}
+					onclick={() => handleSelect(node.id)}>
+					<span class="node-icon" aria-hidden="true">{node.icon ?? '📦'}</span>
+					<span class="node-title">{node.title || 'Sin título'}</span>
+				</button>
+			{/each}
+		{:else if activeTagFilter}
 			{#if filteredTagNodes.length === 0}
 				<div class="empty-tree">
 					<p>No hay notas con #{activeTagFilter}.</p>
@@ -417,6 +468,21 @@
 
 	.icon-btn:hover {
 		background: var(--bg-hover);
+	}
+
+	.icon-btn.active-filter {
+		border-color: var(--accent, #2563eb);
+		color: var(--accent, #2563eb);
+	}
+
+	.archive-banner {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		padding: 4px 8px 6px;
+		font-size: 0.74rem;
+		font-weight: 600;
+		color: var(--fg-secondary);
 	}
 
 	.tree-list {
