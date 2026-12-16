@@ -37,6 +37,12 @@ import {
 } from '../tree/treeUtils.js';
 import { computeReminderAt } from '../calendar/calendarUtils.js';
 import { findBacklinks, type BacklinkHit } from '../editor/outlineAndBacklinks.js';
+import {
+	expandTemplateVariables,
+	formatQuickCaptureEntry,
+	INBOX_NOTE_TITLE,
+	TEMPLATE_TAG,
+} from '../editor/templates.js';
 import type {
 	AttachmentMeta,
 	CalendarItem,
@@ -97,6 +103,17 @@ export class VaultStore {
 		this.nodes
 			.filter((n) => n.deletedAt === null && Boolean(n.isArchived))
 			.sort((a, b) => b.updatedAt - a.updatedAt),
+	);
+
+	templateNodes = $derived<NodeMeta[]>(
+		this.nodes
+			.filter(
+				(n) =>
+					n.deletedAt === null &&
+					!n.isArchived &&
+					Boolean(n.tags?.some((t) => t === TEMPLATE_TAG || t === 'template')),
+			)
+			.sort((a, b) => a.title.localeCompare(b.title)),
 	);
 
 	selectedNode = $derived<NodeMeta | null>(
@@ -1163,6 +1180,81 @@ export class VaultStore {
 		}
 
 		return map;
+	}
+
+	async createNodeFromTemplate(options: {
+		parentId: string | null;
+		titleTemplate: string;
+		bodyTemplate: string;
+		icon?: string | null;
+		tags?: string[];
+		now?: Date;
+	}): Promise<NodeMeta> {
+		const now = options.now ?? new Date();
+		const title = expandTemplateVariables(options.titleTemplate, now).trim() || 'Nueva nota';
+		const content = expandTemplateVariables(options.bodyTemplate, now);
+		const created = await this.createNode(options.parentId, title, {
+			icon: options.icon ?? '📄',
+			initialContent: content,
+		});
+		const cleanTags = (options.tags ?? []).filter((t) => t !== TEMPLATE_TAG && t !== 'template');
+		for (const tag of cleanTags) {
+			await this.addTagToNode(created.id, tag);
+		}
+		return this.nodes.find((n) => n.id === created.id) ?? created;
+	}
+
+	async getNodeBodyText(nodeId: string): Promise<string> {
+		if (!this.key) return '';
+		const node = this.nodes.find((n) => n.id === nodeId);
+		if (!node || (node.isProtected && !this.unlockedProtectedIds.has(nodeId))) return '';
+		const cached = this.bodyCache.get(nodeId);
+		if (cached) return cached.content;
+		const loaded = await this.db.getNodeBody(this.key, nodeId);
+		return loaded?.content ?? '';
+	}
+
+	/**
+	 * Quickly captures a text snippet / URL into a dedicated "Bandeja de entrada" root note
+	 * (or creates a new child note under it if `asNewNote` is true).
+	 */
+	async quickCapture(input: {
+		text: string;
+		url?: string;
+		title?: string;
+		asNewNote?: boolean;
+		now?: Date;
+	}): Promise<NodeMeta> {
+		if (!this.key) throw new Error('Bóveda bloqueada');
+		const now = input.now ?? new Date();
+
+		let inbox = this.nodes.find(
+			(n) => n.deletedAt === null && n.parentId === null && n.title === INBOX_NOTE_TITLE,
+		);
+		if (!inbox) {
+			inbox = await this.createNode(null, INBOX_NOTE_TITLE, {
+				icon: '📥',
+				initialContent: '# Bandeja de entrada\n\nRecortes y capturas rápidas.',
+			});
+		}
+
+		const entryMd = formatQuickCaptureEntry({ text: input.text, url: input.url, now });
+		if (input.asNewNote) {
+			const noteTitle =
+				input.title?.trim() ||
+				expandTemplateVariables('Captura — {{fecha}} {{hora}}', now);
+			return this.createNode(inbox.id, noteTitle, {
+				icon: '📌',
+				initialContent: entryMd,
+			});
+		}
+
+		const prevContent = await this.getNodeBodyText(inbox.id);
+		const nextContent = prevContent.trim()
+			? `${prevContent.trimEnd()}\n\n---\n\n${entryMd}`
+			: entryMd;
+		await this.saveNodeContent(inbox.id, nextContent);
+		return inbox;
 	}
 
 	async getBacklinks(targetNodeId: string): Promise<BacklinkHit[]> {

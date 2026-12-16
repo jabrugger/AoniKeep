@@ -17,6 +17,7 @@
 	import QuickJumpModal, { type QuickJumpActionId } from '../lib/components/QuickJumpModal.svelte';
 	import SecretFieldsStrip from '../lib/components/SecretFieldsStrip.svelte';
 	import SyncModal from '../lib/components/SyncModal.svelte';
+	import TemplatesAndCaptureModal from '../lib/components/TemplatesAndCaptureModal.svelte';
 	import TreeSidebar from '../lib/components/TreeSidebar.svelte';
 	import UpdateDialog from '../lib/components/UpdateDialog.svelte';
 	import VaultLockScreen from '../lib/components/VaultLockScreen.svelte';
@@ -48,6 +49,7 @@
 	let portabilityOpen = $state(false);
 	let notificationsOpen = $state(false);
 	let deviceUnlockOpen = $state(false);
+	let templatesModalTab = $state<'templates' | 'capture' | null>(null);
 	let activeView = $state<'notes' | 'calendar'>('notes');
 	let saveTimer: ReturnType<typeof setTimeout> | null = null;
 	let titleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -192,6 +194,7 @@
 				syncModalOpen = false;
 				deviceUnlockOpen = false;
 				quickJumpOpen = false;
+				templatesModalTab = null;
 				focusMode = false;
 			}
 		});
@@ -231,6 +234,15 @@
 				e.preventDefault();
 				flushPendingSave();
 				quickJumpOpen = true;
+			} else if (
+				containers.activeVault?.status === 'unlocked' &&
+				mod &&
+				e.shiftKey &&
+				e.key.toLowerCase() === 'n'
+			) {
+				e.preventDefault();
+				flushPendingSave();
+				templatesModalTab = 'capture';
 			} else if (
 				containers.activeVault?.status === 'unlocked' &&
 				mod &&
@@ -448,6 +460,10 @@
 			const created = await store.createNode(null, 'Nueva nota');
 			activeView = 'notes';
 			await store.selectNode(created.id);
+		} else if (actionId === 'open-templates') {
+			templatesModalTab = 'templates';
+		} else if (actionId === 'open-capture') {
+			templatesModalTab = 'capture';
 		} else if (actionId === 'open-calendar') {
 			activeView = 'calendar';
 		} else if (actionId === 'open-global-search') {
@@ -524,6 +540,10 @@
 							onopensync={() => {
 								flushPendingSave();
 								syncModalOpen = true;
+							}}
+							onopentemplates={() => {
+								flushPendingSave();
+								templatesModalTab = 'templates';
 							}} />
 					</div>
 				{/if}
@@ -910,6 +930,17 @@
 					vault={activeVault}
 					containerName={activeContainer.name}
 					onclose={() => (deviceUnlockOpen = false)} />
+			{/if}
+
+			{#if templatesModalTab}
+				<TemplatesAndCaptureModal
+					vault={activeVault}
+					initialTab={templatesModalTab}
+					oncreated={(nodeId) => {
+						activeView = 'notes';
+						void openInternalNode(nodeId);
+					}}
+					onclose={() => (templatesModalTab = null)} />
 			{/if}
 		{/if}
 	</div>

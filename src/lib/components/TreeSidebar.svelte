@@ -11,6 +11,7 @@
 		onselect?: () => void;
 		onforcesync?: () => Promise<void> | void;
 		onopensync?: () => void;
+		onopentemplates?: () => void;
 	}
 
 	let {
@@ -21,6 +22,7 @@
 		onselect,
 		onforcesync,
 		onopensync,
+		onopentemplates,
 	}: Props = $props();
 
 	const syncStatus = $derived(containerId ? syncManager.getStatus(containerId) : 'idle');
@@ -152,6 +154,15 @@
 				onclick={addRootNode}>
 				+ Nota
 			</button>
+			{#if onopentemplates}
+				<button
+					type="button"
+					class="icon-btn"
+					title="Plantillas y captura rápida (Ctrl+Shift+N)"
+					onclick={onopentemplates}>
+					📋
+				</button>
+			{/if}
 			<button
 				type="button"
 				class="icon-btn"

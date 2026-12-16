@@ -4,6 +4,8 @@
 
 	export type QuickJumpActionId =
 		| 'new-note'
+		| 'open-templates'
+		| 'open-capture'
 		| 'open-calendar'
 		| 'open-global-search'
 		| 'open-sync'
@@ -37,6 +39,8 @@
 
 	const ACTIONS: Array<{ id: QuickJumpActionId; icon: string; title: string; keywords: string }> = [
 		{ id: 'new-note', icon: '➕', title: 'Nueva nota raíz', keywords: 'crear nueva nota' },
+		{ id: 'open-templates', icon: '📋', title: 'Crear desde plantilla', keywords: 'plantilla template minuta checklist' },
+		{ id: 'open-capture', icon: '📥', title: 'Captura rápida a Bandeja de entrada (Ctrl+Shift+N)', keywords: 'captura rapida inbox recorte url' },
 		{ id: 'open-calendar', icon: '📅', title: 'Ir al Calendario', keywords: 'calendario tareas eventos' },
 		{
 			id: 'open-global-search',
