@@ -20,6 +20,7 @@ reqwest = { version = "0.12", default-features = false, features = ["default-tls
 sha2 = "0.10"
 futures-util = "0.3"
 base64 = "0.22"
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
 getrandom = "0.2"
 url = "2"
 open = "5"

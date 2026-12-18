@@ -1,3 +1,6 @@
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use ed25519_dalek::{Signature, VerifyingKey};
 use futures_util::StreamExt;
 use reqwest::redirect::Policy;
 use serde::Serialize;
@@ -9,6 +12,7 @@ use tauri::{AppHandle, Emitter};
 
 const REPO_URL: &str = "https://github.com/jabrugger/AoniKeep";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const UPDATER_PUBLIC_KEY_B64: &str = include_str!("../updater_public_key.txt");
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +88,40 @@ fn parse_sha256_for_file(manifest: &str, target_filename: &str) -> Option<String
     None
 }
 
+fn parse_verifying_key(pubkey_b64: &str) -> Result<VerifyingKey, String> {
+    let raw = STANDARD
+        .decode(pubkey_b64.trim())
+        .map_err(|_| "Llave pública Ed25519 embebida inválida.".to_string())?;
+    let bytes: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| "Llave pública Ed25519 embebida con longitud inválida.".to_string())?;
+    VerifyingKey::from_bytes(&bytes)
+        .map_err(|_| "Llave pública Ed25519 embebida malformada.".to_string())
+}
+
+/// Verifies a strict Ed25519 signature (`SHA256SUMS.txt.sig`) over the exact raw bytes
+/// of `SHA256SUMS.txt` against the embedded public key.
+pub fn verify_ed25519_signature(
+    manifest_bytes: &[u8],
+    sig_b64: &str,
+    pubkey_b64: &str,
+) -> Result<(), String> {
+    let verifying_key = parse_verifying_key(pubkey_b64)?;
+    let sig_raw = STANDARD
+        .decode(sig_b64.trim())
+        .map_err(|_| "La firma SHA256SUMS.txt.sig tiene un formato Base64 inválido.".to_string())?;
+    let sig_bytes: [u8; 64] = sig_raw
+        .try_into()
+        .map_err(|_| "La firma SHA256SUMS.txt.sig no tiene 64 bytes Ed25519.".to_string())?;
+    let signature = Signature::from_bytes(&sig_bytes);
+    verifying_key
+        .verify_strict(manifest_bytes, &signature)
+        .map_err(|_| {
+            "La firma criptográfica Ed25519 de SHA256SUMS.txt no es válida. Actualización abortada."
+                .to_string()
+        })
+}
+
 fn installer_filename_for_tag(tag: &str) -> String {
     let ver = tag.trim().trim_start_matches(['v', 'V']);
     format!("AoniKeep_{}_x64-setup.exe", ver)
@@ -151,6 +189,7 @@ pub async fn download_and_install_update(app: AppHandle, latest_tag: String) -> 
 
     let installer_name = installer_filename_for_tag(&latest_tag);
     let sums_url = format!("{}/releases/download/{}/SHA256SUMS.txt", REPO_URL, latest_tag);
+    let sig_url = format!("{}/releases/download/{}/SHA256SUMS.txt.sig", REPO_URL, latest_tag);
     let installer_url = format!(
         "{}/releases/download/{}/{}",
         REPO_URL, latest_tag, installer_name
@@ -162,7 +201,7 @@ pub async fn download_and_install_update(app: AppHandle, latest_tag: String) -> 
         .build()
         .map_err(|e| format!("Error de cliente HTTP: {}", e))?;
 
-    // 1. Fetch & parse SHA256SUMS.txt first (refuse to install unverified binaries!)
+    // 1. Fetch SHA256SUMS.txt and its detached Ed25519 signature (refuse unverified releases!)
     let sums_resp = client
         .get(&sums_url)
         .send()
@@ -174,11 +213,33 @@ pub async fn download_and_install_update(app: AppHandle, latest_tag: String) -> 
             sums_resp.status()
         ));
     }
-    let sums_text = sums_resp
-        .text()
+    let sums_bytes = sums_resp
+        .bytes()
         .await
         .map_err(|e| format!("Error leyendo SHA256SUMS.txt: {}", e))?;
-    let expected_sha = parse_sha256_for_file(&sums_text, &installer_name).ok_or_else(|| {
+
+    let sig_resp = client
+        .get(&sig_url)
+        .send()
+        .await
+        .map_err(|e| format!("No se pudo descargar SHA256SUMS.txt.sig: {}", e))?;
+    if !sig_resp.status().is_success() {
+        return Err(format!(
+            "No se encontró la firma criptográfica SHA256SUMS.txt.sig en el release ({}).",
+            sig_resp.status()
+        ));
+    }
+    let sig_text = sig_resp
+        .text()
+        .await
+        .map_err(|e| format!("Error leyendo SHA256SUMS.txt.sig: {}", e))?;
+
+    // 1b. Verify Ed25519 signature over the exact manifest bytes before downloading the installer
+    verify_ed25519_signature(&sums_bytes, &sig_text, UPDATER_PUBLIC_KEY_B64)?;
+
+    let sums_text = std::str::from_utf8(&sums_bytes)
+        .map_err(|_| "SHA256SUMS.txt no es UTF-8 válido.".to_string())?;
+    let expected_sha = parse_sha256_for_file(sums_text, &installer_name).ok_or_else(|| {
         format!(
             "SHA256SUMS.txt no contiene una suma válida para {}.",
             installer_name
@@ -242,4 +303,58 @@ pub async fn download_and_install_update(app: AppHandle, latest_tag: String) -> 
 
     app.exit(0);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_MANIFEST: &[u8] =
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  AoniKeep_0.2.0_x64-setup.exe\n";
+    // Cross-interop vector signed by Node.js crypto.sign('ed25519')
+    const TEST_PUBKEY_B64: &str = "ufhaB972kVFfi6Y4AMgx5XecKVYHJXKq5hrFnxq7rBE=";
+    const TEST_SIG_B64: &str =
+        "DOt8PUQD5xL2fZtMpCyZK/lJpa+iB6V7J1WNoO/ZrUEDoZqJRZ6xvkh6Nfs2gfBaH7DvJFYnbrK9Mz7m71U4BA==";
+
+    #[test]
+    fn embedded_updater_public_key_is_valid_ed25519() {
+        assert!(parse_verifying_key(UPDATER_PUBLIC_KEY_B64).is_ok());
+    }
+
+    #[test]
+    fn verifies_valid_node_generated_ed25519_signature() {
+        assert!(verify_ed25519_signature(TEST_MANIFEST, TEST_SIG_B64, TEST_PUBKEY_B64).is_ok());
+    }
+
+    #[test]
+    fn rejects_tampered_manifest_with_valid_signature() {
+        let tampered =
+            b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  AoniKeep_0.2.0_x64-setup.exe\n";
+        assert!(verify_ed25519_signature(tampered, TEST_SIG_B64, TEST_PUBKEY_B64).is_err());
+    }
+
+    #[test]
+    fn rejects_wrong_public_key_or_malformed_signature() {
+        // Signed with TEST_PUBKEY_B64, verified against embedded production key -> must fail
+        assert!(
+            verify_ed25519_signature(TEST_MANIFEST, TEST_SIG_B64, UPDATER_PUBLIC_KEY_B64).is_err()
+        );
+        assert!(verify_ed25519_signature(TEST_MANIFEST, "not-valid-b64!!!", TEST_PUBKEY_B64).is_err());
+        assert!(verify_ed25519_signature(TEST_MANIFEST, "AAAA", TEST_PUBKEY_B64).is_err());
+    }
+
+    #[test]
+    fn anti_downgrade_and_manifest_parsing() {
+        assert!(is_version_newer("v0.2.0", "0.1.0"));
+        assert!(!is_version_newer("v0.1.0", "0.1.0"));
+        assert!(!is_version_newer("v0.0.9", "0.1.0"));
+        let sha = parse_sha256_for_file(
+            std::str::from_utf8(TEST_MANIFEST).unwrap(),
+            "AoniKeep_0.2.0_x64-setup.exe",
+        );
+        assert_eq!(
+            sha.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+    }
 }

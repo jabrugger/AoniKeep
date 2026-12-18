@@ -16,6 +16,7 @@ npm test         # Suite de tests (Vitest)
 npm run check    # Verificación de tipos Svelte + TypeScript
 npm run build    # Build estático / PWA en build/
 npm run tauri dev # App de escritorio Windows (Tauri v2)
+npm run checksums # Genera SHA256SUMS.txt y lo firma con Ed25519 (SHA256SUMS.txt.sig)
 ```
 
 ## Roadmap futuro
@@ -26,7 +27,6 @@ npm run tauri dev # App de escritorio Windows (Tauri v2)
   - **WebDAV / Nextcloud**
   - **S3 / Cloudflare R2 / MinIO**
   - **Carpeta local / Syncthing** (Windows/Tauri)
-- **Endurecimiento de escritorio (Tauri)**: flujo OAuth nativo en navegador externo (loopback) y CSP estricta en `tauri.conf.json`.
 - **Cambio de clave maestra / rotación de llaves** por contenedor.
 - **Notificaciones Web con app cerrada (pendiente)**: cron / micro-backend opcional para enviar avisos genéricos por mail (sin contenido en texto plano, preservando E2EE) cuando la versión Web está cerrada.
 - **Integración opcional con Google Calendar externo (pendiente)**: evaluar sincronización con cuenta externa de Google Calendar además del calendario interno E2EE.
