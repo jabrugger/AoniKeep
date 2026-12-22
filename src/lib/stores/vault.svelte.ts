@@ -620,7 +620,15 @@ export class VaultStore {
 		patch: Partial<
 			Pick<
 				NodeMeta,
-				'title' | 'icon' | 'color' | 'isReadOnly' | 'isProtected' | 'isPinned' | 'isArchived' | 'tags'
+				| 'title'
+				| 'icon'
+				| 'color'
+				| 'isReadOnly'
+				| 'isProtected'
+				| 'isPinned'
+				| 'isArchived'
+				| 'noteKind'
+				| 'tags'
 			>
 		>,
 	): Promise<void> {

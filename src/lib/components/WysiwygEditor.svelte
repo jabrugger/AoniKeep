@@ -32,12 +32,23 @@
 	import { history, redoCommand, undoCommand } from '@milkdown/kit/plugin/history';
 	import { trailing } from '@milkdown/kit/plugin/trailing';
 	import { callCommand, getMarkdown, insert, replaceAll } from '@milkdown/kit/utils';
+	import {
+		addColumnAfter,
+		addColumnBefore,
+		addRowAfter,
+		addRowBefore,
+		deleteColumn,
+		deleteRow,
+		deleteTable,
+		isInTable,
+	} from '@milkdown/prose/tables';
 	import type { EditorView } from '@milkdown/prose/view';
 
 	import '@milkdown/prose/view/style/prosemirror.css';
 	import '@milkdown/prose/tables/style/tables.css';
 
 	import { codeBlockPlugin } from '../editor/codeHighlight.js';
+	import { optimizeImageFile } from '../editor/imageOptimize.js';
 	import {
 		allMatches,
 		clearTransaction,
@@ -92,6 +103,29 @@
 	let editor: Editor | null = null;
 	let editorReady = $state(false);
 	let activeTools = $state<Set<string>>(new Set());
+	let inTable = $state(false);
+	let compressImages = $state(
+		typeof localStorage !== 'undefined'
+			? localStorage.getItem('aonikeep-compress-images-v1') !== '0'
+			: true,
+	);
+
+	function toggleCompressImages() {
+		compressImages = !compressImages;
+		if (typeof localStorage !== 'undefined') {
+			localStorage.setItem('aonikeep-compress-images-v1', compressImages ? '1' : '0');
+		}
+	}
+
+	function runTableCommand(
+		cmd: (state: EditorView['state'], dispatch?: EditorView['dispatch']) => boolean,
+	) {
+		if (readOnly) return;
+		withView((view) => {
+			cmd(view.state, view.dispatch);
+			view.focus();
+		});
+	}
 
 	let findOpen = $state(false);
 	let showReplace = $state(false);
@@ -211,6 +245,7 @@
 						this.updateState(next);
 						status = findStatus(next);
 						activeTools = computeActiveTools(next);
+						inTable = isInTable(next);
 						if (tr.docChanged) {
 							changed = true;
 							const serialized = ctx.get(serializerCtx)(next.doc);
@@ -399,10 +434,12 @@
 
 	async function handleFileUpload(file: File, asImage: boolean) {
 		if (readOnly || !editor) return;
-		const att = await onuploadfile(file);
+		const isImg = asImage || file.type.startsWith('image/');
+		const fileToUpload = isImg && compressImages ? await optimizeImageFile(file) : file;
+		const att = await onuploadfile(fileToUpload);
 		if (!att) return;
 		const uri = makeAttachmentLink(att.id);
-		if (asImage || file.type.startsWith('image/')) {
+		if (isImg) {
 			editor.action(insert(`![${att.name}](${uri})`));
 		} else {
 			editor.action(insert(`[📎 ${att.name}](${uri})`));
@@ -548,6 +585,19 @@
 			<button
 				type="button"
 				class="wysiwyg-btn"
+				class:active={compressImages}
+				aria-label="Comprimir imágenes grandes al pegar o subir"
+				aria-pressed={compressImages}
+				title={compressImages
+					? 'Compresión automática de imágenes activa (WebP ≤ 1920 px)'
+					: 'Compresión automática de imágenes desactivada (original sin cambios)'}
+				onmousedown={(e) => e.preventDefault()}
+				onclick={toggleCompressImages}>
+				🗜️
+			</button>
+			<button
+				type="button"
+				class="wysiwyg-btn"
 				class:active={findOpen}
 				aria-label="Buscar en esta nota (Ctrl+F)"
 				title="Buscar en esta nota (Ctrl+F)"
@@ -557,6 +607,21 @@
 			</button>
 		</div>
 	</div>
+
+	{#if inTable && !readOnly}
+		<div class="table-context-bar" role="toolbar" aria-label="Acciones de tabla">
+			<span class="table-label">Tabla:</span>
+			<button type="button" class="tbl-btn" onmousedown={(e) => e.preventDefault()} onclick={() => runTableCommand(addRowBefore)}>+ Fila ↑</button>
+			<button type="button" class="tbl-btn" onmousedown={(e) => e.preventDefault()} onclick={() => runTableCommand(addRowAfter)}>+ Fila ↓</button>
+			<button type="button" class="tbl-btn" onmousedown={(e) => e.preventDefault()} onclick={() => runTableCommand(deleteRow)}>− Fila</button>
+			<span class="wysiwyg-sep" aria-hidden="true"></span>
+			<button type="button" class="tbl-btn" onmousedown={(e) => e.preventDefault()} onclick={() => runTableCommand(addColumnBefore)}>+ Col ←</button>
+			<button type="button" class="tbl-btn" onmousedown={(e) => e.preventDefault()} onclick={() => runTableCommand(addColumnAfter)}>+ Col →</button>
+			<button type="button" class="tbl-btn" onmousedown={(e) => e.preventDefault()} onclick={() => runTableCommand(deleteColumn)}>− Col</button>
+			<span class="wysiwyg-sep" aria-hidden="true"></span>
+			<button type="button" class="tbl-btn danger" onmousedown={(e) => e.preventDefault()} onclick={() => runTableCommand(deleteTable)}>🗑 Tabla</button>
+		</div>
+	{/if}
 
 	{#if findOpen}
 		<FindBar
@@ -711,6 +776,42 @@
 		background: var(--border-subtle);
 		margin: 0 4px;
 		flex-shrink: 0;
+	}
+
+	.table-context-bar {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 4px;
+		padding: 4px 10px;
+		border-bottom: 1px solid var(--border-subtle);
+		background: color-mix(in srgb, var(--accent) 8%, var(--bg-app));
+		font-size: 0.74rem;
+		flex: 0 0 auto;
+	}
+
+	.table-label {
+		font-weight: 600;
+		color: var(--fg-secondary);
+		margin-right: 2px;
+	}
+
+	.tbl-btn {
+		border: 1px solid var(--border-subtle);
+		background: var(--bg-surface);
+		color: var(--fg-primary);
+		border-radius: 5px;
+		padding: 2px 7px;
+		font-size: 0.72rem;
+		cursor: pointer;
+	}
+
+	.tbl-btn:hover {
+		background: var(--bg-hover);
+	}
+
+	.tbl-btn.danger {
+		color: var(--danger, #ef4444);
 	}
 
 	.wysiwyg-surface {

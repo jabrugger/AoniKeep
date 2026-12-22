@@ -336,7 +336,14 @@
 					{/if}
 
 					<span class="node-icon" aria-hidden="true">
-						{item.node.icon ?? (item.hasChildren ? '📁' : '📄')}
+						{item.node.icon ??
+							(item.node.noteKind === 'checklist'
+								? '☑️'
+								: item.node.noteKind === 'sheet'
+									? '📊'
+									: item.hasChildren
+										? '📁'
+										: '📄')}
 					</span>
 
 					<span class="node-title">{item.node.title || 'Sin título'}</span>

@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { VaultStore } from '../stores/vault.svelte.js';
-	import type { NodeMeta } from '../types.js';
+	import type { NodeMeta, NoteKind } from '../types.js';
 
 	let {
 		vault,
@@ -76,6 +76,21 @@
 		onclick={() => (showStyleMenu = !showStyleMenu)}>
 		{node.icon ?? '📄'} Ícono / Color
 	</button>
+
+	<select
+		class="pill kind-select"
+		aria-label="Tipo de nota"
+		title="Cambiar tipo de nota (el contenido se conserva en Markdown GFM)"
+		disabled={isProtectedLocked || node.isReadOnly}
+		value={node.noteKind ?? 'note'}
+		onchange={(e) =>
+			void vault.updateNodeMeta(node.id, {
+				noteKind: e.currentTarget.value as NoteKind,
+			})}>
+		<option value="note">📝 Nota</option>
+		<option value="checklist">☑️ Checklist</option>
+		<option value="sheet">📊 Hoja de cálculo</option>
+	</select>
 
 	<button
 		type="button"
@@ -254,6 +269,10 @@
 	.pill.warn {
 		border-color: var(--warning);
 		color: var(--warning);
+	}
+
+	.kind-select {
+		font-family: inherit;
 	}
 
 	.tags-bar {

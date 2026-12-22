@@ -22,6 +22,8 @@ export interface VaultMeta {
 	updatedAt: number;
 }
 
+export type NoteKind = 'note' | 'checklist' | 'sheet';
+
 export interface NodeMeta {
 	id: string;
 	parentId: string | null;
@@ -33,6 +35,7 @@ export interface NodeMeta {
 	isProtected: boolean;
 	isPinned?: boolean;
 	isArchived?: boolean;
+	noteKind?: NoteKind;
 	tags?: string[];
 	attachmentIds: string[];
 	createdAt: number;

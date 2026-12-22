@@ -3,6 +3,7 @@
 	import '../app.css';
 	import AttachmentsStrip from '../lib/components/AttachmentsStrip.svelte';
 	import CalendarView from '../lib/components/CalendarView.svelte';
+	import ChecklistEditor from '../lib/components/ChecklistEditor.svelte';
 	import ContainerHistoryModal from '../lib/components/ContainerHistoryModal.svelte';
 	import ContainerManagerModal from '../lib/components/ContainerManagerModal.svelte';
 	import ContainerTabBar from '../lib/components/ContainerTabBar.svelte';
@@ -16,6 +17,7 @@
 	import ProtectedGate from '../lib/components/ProtectedGate.svelte';
 	import QuickJumpModal, { type QuickJumpActionId } from '../lib/components/QuickJumpModal.svelte';
 	import SecretFieldsStrip from '../lib/components/SecretFieldsStrip.svelte';
+	import SheetEditor from '../lib/components/SheetEditor.svelte';
 	import SyncModal from '../lib/components/SyncModal.svelte';
 	import TemplatesAndCaptureModal from '../lib/components/TemplatesAndCaptureModal.svelte';
 	import TreeSidebar from '../lib/components/TreeSidebar.svelte';
@@ -76,7 +78,9 @@
 	const activeVault = $derived(containers.activeVault);
 	const activeContainer = $derived(containers.activeContainer);
 	const tocHeadings = $derived<TocHeading[]>(
-		activeVault && !activeVault.isSelectedProtectedLocked
+		activeVault &&
+			!activeVault.isSelectedProtectedLocked &&
+			(activeVault.selectedNode?.noteKind ?? 'note') === 'note'
 			? extractHeadings(activeVault.selectedBody?.content ?? '')
 			: [],
 	);
@@ -825,6 +829,19 @@
 
 								{#if activeVault.loadingBody}
 									<p class="loading-note">Descifrando nota…</p>
+								{:else if activeVault.selectedNode.noteKind === 'checklist'}
+									<ChecklistEditor
+										nodeId={`${containers.activeId}:${activeVault.selectedNode.id}`}
+										value={activeVault.selectedBody?.content ?? ''}
+										readOnly={activeVault.selectedNode.isReadOnly}
+										onchange={onEditorChange} />
+								{:else if activeVault.selectedNode.noteKind === 'sheet'}
+									<SheetEditor
+										nodeId={`${containers.activeId}:${activeVault.selectedNode.id}`}
+										value={activeVault.selectedBody?.content ?? ''}
+										title={activeVault.selectedNode.title}
+										readOnly={activeVault.selectedNode.isReadOnly}
+										onchange={onEditorChange} />
 								{:else}
 									<WysiwygEditor
 										bind:this={editorRef}
