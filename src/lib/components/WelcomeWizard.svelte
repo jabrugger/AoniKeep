@@ -14,7 +14,9 @@
 	} from '../portability/importers.js';
 	import { containers } from '../stores/containers.svelte.js';
 	import { syncManager } from '../stores/sync.svelte.js';
-	import type { GoogleDriveSpace } from '../sync/types.js';
+	import { isTauriDesktop } from '../sync/googleAuth.js';
+	import { pickLocalSyncFolder } from '../sync/localFolderAdapter.js';
+	import type { GoogleDriveSpace, SyncProvider } from '../sync/types.js';
 
 	type Step = 'choose' | 'create' | 'drive' | 'import';
 
@@ -31,12 +33,19 @@
 	let newConfirm = $state('');
 	let newPin = $state('');
 
-	// 2. Open from Google Drive
+	// 2. Open from sync provider (Google Drive, Local Folder/Syncthing, WebDAV/Nextcloud)
+	const desktopMode = isTauriDesktop();
+	let linkProvider = $state<Exclude<SyncProvider, 'none'>>('google-drive');
 	let driveSpace = $state<GoogleDriveSpace>('appDataFolder');
 	let driveFolder = $state('AoniKeep - Personal');
 	let driveTabName = $state('');
 	let driveClientId = $state('');
 	let driveManualToken = $state('');
+	let localFolderPath = $state('');
+	let webdavUrl = $state('');
+	let webdavBasePath = $state('AoniKeep - Personal');
+	let webdavUser = $state('');
+	let webdavPass = $state('');
 	let drivePassword = $state('');
 
 	// 3. Import from offline backup
@@ -83,11 +92,17 @@
 		}
 	}
 
+	async function handlePickLocalFolder() {
+		errorMsg = null;
+		const selected = await pickLocalSyncFolder();
+		if (selected) localFolderPath = selected;
+	}
+
 	async function handleOpenFromDrive(e: SubmitEvent) {
 		e.preventDefault();
 		errorMsg = null;
-		if (!driveFolder.trim() || !drivePassword) {
-			errorMsg = 'Completá la carpeta de Google Drive y la clave maestra.';
+		if (!drivePassword) {
+			errorMsg = 'Ingresá la clave maestra del contenedor.';
 			return;
 		}
 
@@ -95,42 +110,103 @@
 		let pendingAccessToken: string | null = null;
 		let attached = false;
 		try {
-			const { vaultMeta, session } = await syncManager.fetchRemoteVaultMetaFromGoogleDrive({
-				folderName: driveFolder.trim(),
-				space: driveSpace,
-				googleClientId: driveClientId.trim(),
-				manualToken: driveManualToken.trim() || undefined,
-			});
-			pendingAccessToken = session.accessToken;
-			await verifyAndUnlockVault(vaultMeta, drivePassword);
+			if (linkProvider === 'local-folder') {
+				const folder = localFolderPath.trim();
+				if (!folder) {
+					errorMsg = 'Elegí o ingresá la carpeta local / Syncthing.';
+					return;
+				}
+				const vaultMeta = await syncManager.fetchRemoteVaultMetaFromLocalFolder(folder);
+				await verifyAndUnlockVault(vaultMeta, drivePassword);
+				const name =
+					driveTabName.trim() ||
+					folder
+						.split(/[\\/]/)
+						.filter(Boolean)
+						.pop()
+						?.replace(/^AoniKeep\s*-\s*/i, '') ||
+					'Personal';
+				const { entry, store } = await containers.linkRemoteContainer(
+					name,
+					'📁',
+					vaultMeta,
+					drivePassword,
+				);
+				await syncManager.connectLocalFolder(entry.id, entry.name, folder, store);
+				await syncManager.syncNow(entry.id, entry.name, store);
+			} else if (linkProvider === 'webdav') {
+				const url = webdavUrl.trim();
+				const user = webdavUser.trim();
+				const basePath = webdavBasePath.trim();
+				if (!url || !user || !webdavPass) {
+					errorMsg = 'Completá la URL WebDAV, usuario y contraseña.';
+					return;
+				}
+				const vaultMeta = await syncManager.fetchRemoteVaultMetaFromWebDav({
+					url,
+					basePath,
+					username: user,
+					password: webdavPass,
+				});
+				await verifyAndUnlockVault(vaultMeta, drivePassword);
+				const name =
+					driveTabName.trim() || basePath.replace(/^AoniKeep\s*-\s*/i, '') || 'Personal';
+				const { entry, store } = await containers.linkRemoteContainer(
+					name,
+					'🌐',
+					vaultMeta,
+					drivePassword,
+				);
+				await syncManager.connectWebDav(
+					entry.id,
+					entry.name,
+					{ url, basePath, username: user, password: webdavPass },
+					store,
+				);
+				await syncManager.syncNow(entry.id, entry.name, store);
+			} else {
+				if (!driveFolder.trim()) {
+					errorMsg = 'Completá la carpeta de Google Drive.';
+					return;
+				}
+				const { vaultMeta, session } = await syncManager.fetchRemoteVaultMetaFromGoogleDrive({
+					folderName: driveFolder.trim(),
+					space: driveSpace,
+					googleClientId: driveClientId.trim(),
+					manualToken: driveManualToken.trim() || undefined,
+				});
+				pendingAccessToken = session.accessToken;
+				await verifyAndUnlockVault(vaultMeta, drivePassword);
 
-			const name = driveTabName.trim() || driveFolder.trim().replace(/^AoniKeep\s*-\s*/i, '');
-			const { entry, store } = await containers.linkRemoteContainer(
-				name,
-				'☁️',
-				vaultMeta,
-				drivePassword,
-			);
+				const name = driveTabName.trim() || driveFolder.trim().replace(/^AoniKeep\s*-\s*/i, '');
+				const { entry, store } = await containers.linkRemoteContainer(
+					name,
+					'☁️',
+					vaultMeta,
+					drivePassword,
+				);
 
-			syncManager.updateConfig(entry.id, entry.name, {
-				provider: 'google-drive',
-				googleClientId: driveClientId.trim(),
-				googleDriveSpace: driveSpace,
-				folderName: driveFolder.trim(),
-				autoSync: true,
-			});
-			await syncManager.attachLinkedSession(entry.id, entry.name, session, store);
-			attached = true;
-			await syncManager.syncNow(entry.id, entry.name, store);
+				syncManager.updateConfig(entry.id, entry.name, {
+					provider: 'google-drive',
+					googleClientId: driveClientId.trim(),
+					googleDriveSpace: driveSpace,
+					folderName: driveFolder.trim(),
+					autoSync: true,
+				});
+				await syncManager.attachLinkedSession(entry.id, entry.name, session, store);
+				attached = true;
+				await syncManager.syncNow(entry.id, entry.name, store);
+			}
 
-			drivePassword = '';
 			driveManualToken = '';
 		} catch (err) {
 			if (!attached && pendingAccessToken) {
 				await syncManager.cleanupPendingLinkSession(pendingAccessToken);
 			}
-			errorMsg = err instanceof Error ? err.message : 'No se pudo abrir desde Google Drive.';
+			errorMsg = err instanceof Error ? err.message : 'No se pudo abrir el contenedor.';
 		} finally {
+			drivePassword = '';
+			webdavPass = '';
 			busy = false;
 		}
 	}
@@ -248,8 +324,8 @@
 				<button type="button" class="choice-card" onclick={() => goStep('drive')}>
 					<span class="choice-icon" aria-hidden="true">☁️</span>
 					<div class="choice-text">
-						<strong>Abrir desde Google Drive</strong>
-						<span>Conectá un contenedor ya sincronizado desde otro dispositivo.</span>
+						<strong>Abrir contenedor sincronizado</strong>
+						<span>Conectá un contenedor desde Google Drive, WebDAV / Nextcloud o carpeta local / Syncthing.</span>
 					</div>
 				</button>
 
@@ -312,21 +388,67 @@
 			<form class="wizard-form" onsubmit={handleOpenFromDrive}>
 				<div class="step-head">
 					<button type="button" class="back-btn" onclick={() => goStep('choose')}>← Volver</button>
-					<strong>Abrir desde Google Drive</strong>
+					<strong>Abrir contenedor sincronizado</strong>
 				</div>
 
 				<label class="field">
-					<span>Ubicación en Google Drive</span>
-					<select bind:value={driveSpace} disabled={busy}>
-						<option value="appDataFolder">🔒 Oculto en Drive (appDataFolder)</option>
-						<option value="drive">📁 Carpeta visible en "Mi unidad"</option>
+					<span>Origen de sincronización</span>
+					<select bind:value={linkProvider} disabled={busy}>
+						<option value="google-drive">☁️ Google Drive</option>
+						{#if desktopMode}
+							<option value="local-folder">📁 Carpeta local / Syncthing</option>
+						{/if}
+						<option value="webdav">🌐 WebDAV / Nextcloud</option>
 					</select>
 				</label>
 
-				<label class="field">
-					<span>Carpeta en Google Drive</span>
-					<input type="text" bind:value={driveFolder} placeholder="AoniKeep - Personal" required disabled={busy} />
-				</label>
+				{#if linkProvider === 'local-folder'}
+					<label class="field">
+						<span>Carpeta local / Syncthing</span>
+						<div style="display:flex;gap:8px">
+							<input
+								type="text"
+								style="flex:1;min-width:0"
+								bind:value={localFolderPath}
+								placeholder="C:\Users\vos\Syncthing\AoniKeep - Personal"
+								required
+								disabled={busy} />
+							<button type="button" class="back-btn" disabled={busy} onclick={() => void handlePickLocalFolder()}>
+								📂 Elegir
+							</button>
+						</div>
+					</label>
+				{:else if linkProvider === 'webdav'}
+					<label class="field">
+						<span>URL del servidor WebDAV</span>
+						<input type="url" bind:value={webdavUrl} placeholder="https://nube.ejemplo.com/remote.php/dav/files/usuario" required disabled={busy} />
+					</label>
+					<label class="field">
+						<span>Subcarpeta remota</span>
+						<input type="text" bind:value={webdavBasePath} placeholder="AoniKeep - Personal" disabled={busy} />
+					</label>
+					<label class="field">
+						<span>Usuario WebDAV</span>
+						<input type="text" bind:value={webdavUser} autocomplete="username" required disabled={busy} />
+					</label>
+					<label class="field">
+						<span>Contraseña / App password WebDAV</span>
+						<input type="password" bind:value={webdavPass} autocomplete="current-password" required disabled={busy} />
+					</label>
+				{:else}
+					<label class="field">
+						<span>Ubicación en Google Drive</span>
+						<select bind:value={driveSpace} disabled={busy}>
+							<option value="appDataFolder">🔒 Oculto en Drive (appDataFolder)</option>
+							<option value="drive">📁 Carpeta visible en "Mi unidad"</option>
+						</select>
+					</label>
+
+					<label class="field">
+						<span>Carpeta en Google Drive</span>
+						<input type="text" bind:value={driveFolder} placeholder="AoniKeep - Personal" required disabled={busy} />
+					</label>
+				{/if}
 
 				<label class="field">
 					<span>Nombre de la pestaña <small>(opcional)</small></span>
@@ -338,19 +460,21 @@
 					<input type="password" bind:value={drivePassword} autocomplete="current-password" placeholder="••••••••" required disabled={busy} />
 				</label>
 
-				<details class="advanced-box">
-					<summary>Opciones avanzadas</summary>
-					<div class="advanced-body">
-						<label class="field">
-							<span>Google OAuth Client ID personalizado <small>(opcional)</small></span>
-							<input type="text" bind:value={driveClientId} placeholder="Dejá vacío para usar el Client ID incluido" disabled={busy} />
-						</label>
-						<label class="field">
-							<span>Token manual (OAuth Bearer)</span>
-							<input type="password" bind:value={driveManualToken} placeholder="Pegar access token…" disabled={busy} />
-						</label>
-					</div>
-				</details>
+				{#if linkProvider === 'google-drive'}
+					<details class="advanced-box">
+						<summary>Opciones avanzadas</summary>
+						<div class="advanced-body">
+							<label class="field">
+								<span>Google OAuth Client ID personalizado <small>(opcional)</small></span>
+								<input type="text" bind:value={driveClientId} placeholder="Dejá vacío para usar el Client ID incluido" disabled={busy} />
+							</label>
+							<label class="field">
+								<span>Token manual (OAuth Bearer)</span>
+								<input type="password" bind:value={driveManualToken} placeholder="Pegar access token…" disabled={busy} />
+							</label>
+						</div>
+					</details>
+				{/if}
 
 				{#if errorMsg}
 					<p class="error" role="alert">{errorMsg}</p>
@@ -358,7 +482,15 @@
 
 				<div class="btn-row">
 					<button type="submit" class="primary-btn" disabled={busy}>
-						{busy ? 'Conectando y descifrando…' : '☁️ Conectar y abrir desde Drive'}
+						{#if busy}
+							Conectando y descifrando…
+						{:else if linkProvider === 'local-folder'}
+							📁 Conectar y abrir desde carpeta
+						{:else if linkProvider === 'webdav'}
+							🌐 Conectar y abrir desde WebDAV
+						{:else}
+							☁️ Conectar y abrir desde Drive
+						{/if}
 					</button>
 				</div>
 			</form>

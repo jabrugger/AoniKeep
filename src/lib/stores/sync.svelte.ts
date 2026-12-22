@@ -10,12 +10,47 @@ import {
 	type OAuthTokenResult,
 } from '../sync/googleAuth.js';
 import { GoogleDriveAdapter } from '../sync/googleDriveAdapter.js';
+import { LocalFolderAdapter, type LocalFolderBackend } from '../sync/localFolderAdapter.js';
 import { loadContainerSyncConfig, saveContainerSyncConfig } from '../sync/syncConfig.js';
-import type { ContainerSyncConfig, GoogleDriveSpace, SyncStatus, SyncSummary } from '../sync/types.js';
+import type {
+	ContainerSyncConfig,
+	GoogleDriveSpace,
+	SyncAdapter,
+	SyncProvider,
+	SyncStatus,
+	SyncSummary,
+} from '../sync/types.js';
+import {
+	clearWebDavCredentials,
+	hasWebDavCredentials,
+	saveWebDavCredentials,
+	WebDavAdapter,
+} from '../sync/webdavAdapter.js';
 import type { VaultMeta } from '../types.js';
 import type { VaultStore } from './vault.svelte.js';
 
 const PENDING_LINK_CONTAINER_ID = '__pending_link__';
+
+export function getSyncProviderLabel(provider: SyncProvider): string {
+	switch (provider) {
+		case 'local-folder':
+			return 'Carpeta local';
+		case 'webdav':
+			return 'WebDAV';
+		case 'none':
+			return 'Sin sync';
+		case 'google-drive':
+		default:
+			return 'Google Drive';
+	}
+}
+
+export interface SyncManagerTestOptions {
+	localBackend?: LocalFolderBackend;
+	webdavFetch?: typeof fetch;
+	forceWebFetch?: boolean;
+	isDesktop?: () => boolean;
+}
 
 export class SyncManager {
 	statusByContainer = $state<Record<string, SyncStatus>>({});
@@ -23,10 +58,20 @@ export class SyncManager {
 	errorByContainer = $state<Record<string, string | null>>({});
 	connectedByContainer = $state<Record<string, boolean>>({});
 	sessionExpiredByContainer = $state<Record<string, boolean>>({});
+	providerByContainer = $state<Record<string, SyncProvider>>({});
 	online = $state<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
 
-	private adapters = new Map<string, GoogleDriveAdapter>();
+	private adapters = new Map<string, SyncAdapter>();
 	private restoredChecked = new Set<string>();
+	private options: SyncManagerTestOptions;
+
+	constructor(options: SyncManagerTestOptions = {}) {
+		this.options = options;
+	}
+
+	private isDesktopMode(): boolean {
+		return this.options.isDesktop ? this.options.isDesktop() : isTauriDesktop();
+	}
 
 	initNetworkListeners(onReconnect: () => void): () => void {
 		if (typeof window === 'undefined') return () => {};
@@ -49,31 +94,100 @@ export class SyncManager {
 		return loadContainerSyncConfig(containerId, containerName);
 	}
 
+	getProvider(containerId: string, containerName = ''): SyncProvider {
+		const cached = this.providerByContainer[containerId];
+		if (cached) return cached;
+		if (!containerId) return 'google-drive';
+		return this.getConfig(containerId, containerName).provider;
+	}
+
+	requiresNetwork(containerId: string, containerName = ''): boolean {
+		return this.getProvider(containerId, containerName) !== 'local-folder';
+	}
+
 	updateConfig(
 		containerId: string,
 		containerName: string,
 		patch: Partial<ContainerSyncConfig>,
 	): ContainerSyncConfig {
-		const next = { ...this.getConfig(containerId, containerName), ...patch };
+		const prev = this.getConfig(containerId, containerName);
+		const targetChanged =
+			(patch.provider !== undefined && patch.provider !== prev.provider) ||
+			(patch.localFolderPath !== undefined &&
+				patch.localFolderPath.trim() !== (prev.localFolderPath ?? '').trim()) ||
+			(patch.webdavUrl !== undefined &&
+				patch.webdavUrl.trim() !== (prev.webdavUrl ?? '').trim()) ||
+			(patch.webdavBasePath !== undefined &&
+				patch.webdavBasePath.trim() !== (prev.webdavBasePath ?? '').trim()) ||
+			(patch.googleDriveSpace !== undefined && patch.googleDriveSpace !== prev.googleDriveSpace);
+
+		const next: ContainerSyncConfig = {
+			...prev,
+			...patch,
+			...(targetChanged
+				? {
+						syncedNodeRevs: patch.syncedNodeRevs ?? {},
+						syncedFileEtags: patch.syncedFileEtags ?? {},
+					}
+				: {}),
+		};
 		saveContainerSyncConfig(containerId, next);
-		const adapter = this.adapters.get(containerId);
-		if (adapter && patch.folderName) {
-			adapter.setFolderName(patch.folderName);
+
+		if (this.providerByContainer[containerId] !== next.provider) {
+			this.providerByContainer = { ...this.providerByContainer, [containerId]: next.provider };
 		}
-		if (adapter && patch.googleDriveSpace) {
-			adapter.setSpace(patch.googleDriveSpace);
+
+		if (patch.provider !== undefined && patch.provider !== prev.provider) {
+			this.suspendSession(containerId);
+			this.adapters.delete(containerId);
+		} else {
+			const adapter = this.adapters.get(containerId);
+			if (adapter instanceof GoogleDriveAdapter) {
+				if (patch.folderName) adapter.setFolderName(patch.folderName);
+				if (patch.googleDriveSpace) adapter.setSpace(patch.googleDriveSpace);
+			} else if (adapter instanceof LocalFolderAdapter) {
+				if (patch.localFolderPath !== undefined) adapter.setFolderPath(patch.localFolderPath);
+			} else if (adapter instanceof WebDavAdapter) {
+				adapter.updateConfig({
+					baseUrl: patch.webdavUrl,
+					basePath: patch.webdavBasePath,
+					username: patch.webdavUsername,
+				});
+			}
 		}
 		return next;
 	}
 
-	private getOrCreateAdapter(containerId: string, containerName: string): GoogleDriveAdapter {
-		let adapter = this.adapters.get(containerId);
-		if (!adapter) {
-			const cfg = this.getConfig(containerId, containerName);
-			adapter = new GoogleDriveAdapter(cfg.folderName, null, cfg.googleDriveSpace);
-			this.adapters.set(containerId, adapter);
+	private getOrCreateGoogleAdapter(containerId: string, containerName: string): GoogleDriveAdapter {
+		const existing = this.adapters.get(containerId);
+		if (existing instanceof GoogleDriveAdapter) {
+			return existing;
 		}
+		const cfg = this.getConfig(containerId, containerName);
+		const adapter = new GoogleDriveAdapter(cfg.folderName, null, cfg.googleDriveSpace);
+		this.adapters.set(containerId, adapter);
 		return adapter;
+	}
+
+	private createLocalAdapter(folderPath: string, connected = true): LocalFolderAdapter {
+		return new LocalFolderAdapter(folderPath, connected, this.options.localBackend);
+	}
+
+	private createWebDavAdapter(
+		containerId: string,
+		cfg: { url: string; basePath: string; username: string; password?: string | null },
+		connected = true,
+	): WebDavAdapter {
+		return new WebDavAdapter({
+			baseUrl: cfg.url,
+			basePath: cfg.basePath,
+			username: cfg.username,
+			containerId,
+			password: cfg.password ?? null,
+			connected,
+			fetchFn: this.options.webdavFetch,
+			forceWebFetch: this.options.forceWebFetch,
+		});
 	}
 
 	private attachDesktopRefresher(
@@ -103,29 +217,38 @@ export class SyncManager {
 	}
 
 	getStatus(containerId: string): SyncStatus {
-		if (!this.online) return 'offline';
+		if (!this.online && this.requiresNetwork(containerId)) return 'offline';
 		return this.statusByContainer[containerId] ?? 'idle';
 	}
 
 	private assertContainerUnlocked(containerId: string, vault: VaultStore | null | undefined): void {
 		if (!vault || vault.status !== 'unlocked') {
 			this.suspendSession(containerId);
-			throw new Error('Desbloqueá el contenedor para usar el enlace con Google Drive.');
+			throw new Error('Desbloqueá el contenedor para usar la sincronización.');
 		}
 	}
 
 	/**
-	 * Suspends any active in-memory Google Drive session for a container when it locks or closes.
-	 * On Web, also revokes the ephemeral access token so it cannot be reused while locked.
-	 * On Desktop, detaches the refresher and wipes the in-memory access token while keeping the
-	 * OS keyring refresh token sealed until the user unlocks this container again.
+	 * Suspends any active in-memory sync session for a container when it locks or closes.
+	 * - Google Drive: wipes in-memory token (revokes on Web; keeps OS keyring sealed on Desktop).
+	 * - WebDAV: wipes RAM password (keeps OS keyring sealed on Desktop).
+	 * - Local Folder: disconnects the adapter while locked.
 	 */
 	suspendSession(containerId: string): void {
 		if (!containerId) return;
 		const adapter = this.adapters.get(containerId);
-		const currentToken = adapter?.getAccessToken() ?? null;
-		adapter?.setTokenRefresher(null);
-		adapter?.setAccessToken(null, null);
+		if (adapter instanceof GoogleDriveAdapter) {
+			const currentToken = adapter.getAccessToken() ?? null;
+			adapter.setTokenRefresher(null);
+			adapter.setAccessToken(null, null);
+			if (!this.isDesktopMode() && currentToken) {
+				void revokeGoogleAccessToken(currentToken);
+			}
+		} else if (adapter instanceof WebDavAdapter) {
+			adapter.wipeCredentials();
+		} else if (adapter instanceof LocalFolderAdapter) {
+			adapter.setConnected(false);
+		}
 		if (this.connectedByContainer[containerId]) {
 			this.connectedByContainer = { ...this.connectedByContainer, [containerId]: false };
 		}
@@ -133,9 +256,6 @@ export class SyncManager {
 			this.statusByContainer = { ...this.statusByContainer, [containerId]: 'idle' };
 		}
 		this.restoredChecked.delete(containerId);
-		if (!isTauriDesktop() && currentToken) {
-			void revokeGoogleAccessToken(currentToken);
-		}
 	}
 
 	suspendAllSessions(): void {
@@ -159,8 +279,8 @@ export class SyncManager {
 	}
 
 	/**
-	 * On Desktop (Tauri), checks Windows Credential Manager for a saved refresh token
-	 * ONLY when the container is unlocked so a locked container never exposes or uses its Google link.
+	 * Restores a saved sync session ONLY when the container is unlocked so a locked
+	 * container never exposes or uses its external sync link or credentials.
 	 */
 	async restoreSession(
 		containerId: string,
@@ -171,18 +291,65 @@ export class SyncManager {
 			if (containerId) this.suspendSession(containerId);
 			return false;
 		}
+
+		const cfg = this.getConfig(containerId, containerName);
+		if (this.providerByContainer[containerId] !== cfg.provider) {
+			this.providerByContainer = { ...this.providerByContainer, [containerId]: cfg.provider };
+		}
+
 		if (this.connectedByContainer[containerId]) return true;
 		if (this.restoredChecked.has(containerId)) return false;
 		this.restoredChecked.add(containerId);
 
+		if (cfg.provider === 'none') return false;
+
+		if (cfg.provider === 'local-folder') {
+			const folderPath = (cfg.localFolderPath ?? '').trim();
+			if (!folderPath || !this.isDesktopMode()) return false;
+			if (vault.status !== 'unlocked') {
+				this.suspendSession(containerId);
+				return false;
+			}
+			const adapter = this.createLocalAdapter(folderPath, true);
+			this.adapters.set(containerId, adapter);
+			this.connectedByContainer = { ...this.connectedByContainer, [containerId]: true };
+			this.sessionExpiredByContainer = { ...this.sessionExpiredByContainer, [containerId]: false };
+			return true;
+		}
+
+		if (cfg.provider === 'webdav') {
+			const url = (cfg.webdavUrl ?? '').trim();
+			const username = (cfg.webdavUsername ?? '').trim();
+			if (!url || !username || !this.isDesktopMode()) return false;
+			const hasCreds = await hasWebDavCredentials(containerId);
+			if (!hasCreds || vault.status !== 'unlocked') {
+				if (vault.status !== 'unlocked') this.suspendSession(containerId);
+				return false;
+			}
+			const adapter = this.createWebDavAdapter(
+				containerId,
+				{
+					url,
+					basePath: (cfg.webdavBasePath ?? `AoniKeep - ${containerName}`).trim(),
+					username,
+					password: null,
+				},
+				true,
+			);
+			this.adapters.set(containerId, adapter);
+			this.connectedByContainer = { ...this.connectedByContainer, [containerId]: true };
+			this.sessionExpiredByContainer = { ...this.sessionExpiredByContainer, [containerId]: false };
+			return true;
+		}
+
+		// Default: Google Drive
 		const hasSession = await hasStoredGoogleDriveSession(containerId);
 		if (!hasSession || vault.status !== 'unlocked') {
 			if (vault.status !== 'unlocked') this.suspendSession(containerId);
 			return false;
 		}
 
-		const cfg = this.getConfig(containerId, containerName);
-		const adapter = this.getOrCreateAdapter(containerId, containerName);
+		const adapter = this.getOrCreateGoogleAdapter(containerId, containerName);
 		adapter.setFolderName(cfg.folderName);
 		adapter.setSpace(cfg.googleDriveSpace);
 		this.attachDesktopRefresher(adapter, containerId, containerName);
@@ -199,20 +366,20 @@ export class SyncManager {
 		this.assertContainerUnlocked(containerId, vault);
 		this.errorByContainer = { ...this.errorByContainer, [containerId]: null };
 		this.sessionExpiredByContainer = { ...this.sessionExpiredByContainer, [containerId]: false };
-		const cfg = this.getConfig(containerId, containerName);
+		const cfg = this.updateConfig(containerId, containerName, { provider: 'google-drive' });
 		const tokenRes = await connectGoogleDriveOAuth({
 			containerId,
 			space: cfg.googleDriveSpace,
 			overrideClientId: cfg.googleClientId,
 		});
 		if (!vault || vault.status !== 'unlocked') {
-			if (!isTauriDesktop()) {
+			if (!this.isDesktopMode()) {
 				void revokeGoogleAccessToken(tokenRes.accessToken);
 			}
 			this.suspendSession(containerId);
 			throw new Error('El contenedor se bloqueó durante la conexión con Google Drive.');
 		}
-		const adapter = this.getOrCreateAdapter(containerId, containerName);
+		const adapter = this.getOrCreateGoogleAdapter(containerId, containerName);
 		adapter.setFolderName(cfg.folderName);
 		adapter.setSpace(cfg.googleDriveSpace);
 		adapter.setAccessToken(tokenRes.accessToken, tokenRes.expiresAt);
@@ -224,6 +391,90 @@ export class SyncManager {
 		this.connectedByContainer = { ...this.connectedByContainer, [containerId]: true };
 	}
 
+	async connectLocalFolder(
+		containerId: string,
+		containerName: string,
+		folderPath: string,
+		vault: VaultStore | null | undefined,
+	): Promise<void> {
+		this.assertContainerUnlocked(containerId, vault);
+		const trimmed = folderPath.trim();
+		if (!trimmed) {
+			throw new Error('Elegí o ingresá una carpeta local válida.');
+		}
+		if (!this.isDesktopMode() && !this.options.localBackend) {
+			throw new Error(
+				'La sincronización por carpeta local / Syncthing requiere la app de escritorio Windows.',
+			);
+		}
+		this.errorByContainer = { ...this.errorByContainer, [containerId]: null };
+		this.sessionExpiredByContainer = { ...this.sessionExpiredByContainer, [containerId]: false };
+
+		const adapter = this.createLocalAdapter(trimmed, true);
+		await adapter.listFiles();
+
+		if (!vault || vault.status !== 'unlocked') {
+			adapter.setConnected(false);
+			this.suspendSession(containerId);
+			throw new Error('El contenedor se bloqueó durante la conexión con la carpeta local.');
+		}
+
+		this.updateConfig(containerId, containerName, {
+			provider: 'local-folder',
+			localFolderPath: trimmed,
+		});
+		this.adapters.set(containerId, adapter);
+		this.connectedByContainer = { ...this.connectedByContainer, [containerId]: true };
+	}
+
+	async connectWebDav(
+		containerId: string,
+		containerName: string,
+		options: { url: string; basePath: string; username: string; password: string },
+		vault: VaultStore | null | undefined,
+	): Promise<void> {
+		this.assertContainerUnlocked(containerId, vault);
+		const url = options.url.trim();
+		const basePath = options.basePath.trim() || `AoniKeep - ${containerName}`;
+		const username = options.username.trim();
+		const password = options.password;
+
+		if (!url) throw new Error('Ingresá la URL del servidor WebDAV.');
+		if (!username) throw new Error('Ingresá el usuario WebDAV.');
+		if (!password) throw new Error('Ingresá la contraseña o token de aplicación WebDAV.');
+
+		this.errorByContainer = { ...this.errorByContainer, [containerId]: null };
+		this.sessionExpiredByContainer = { ...this.sessionExpiredByContainer, [containerId]: false };
+
+		const adapter = this.createWebDavAdapter(
+			containerId,
+			{ url, basePath, username, password },
+			true,
+		);
+		await adapter.testConnection();
+
+		if (!vault || vault.status !== 'unlocked') {
+			adapter.wipeCredentials();
+			this.suspendSession(containerId);
+			throw new Error('El contenedor se bloqueó durante la conexión con WebDAV.');
+		}
+
+		if (this.isDesktopMode() && !this.options.forceWebFetch) {
+			await saveWebDavCredentials(containerId, password);
+			// Clear RAM copy so desktop relies strictly on OS Credential Manager.
+			adapter.setPassword(null);
+		}
+
+		this.updateConfig(containerId, containerName, {
+			provider: 'webdav',
+			webdavUrl: url,
+			webdavBasePath: basePath,
+			webdavUsername: username,
+		});
+		this.adapters.set(containerId, adapter);
+		this.connectedByContainer = { ...this.connectedByContainer, [containerId]: true };
+	}
+
 	setManualToken(
 		containerId: string,
 		containerName: string,
@@ -232,8 +483,8 @@ export class SyncManager {
 	): void {
 		this.assertContainerUnlocked(containerId, vault);
 		const trimmed = token.trim();
-		const adapter = this.getOrCreateAdapter(containerId, containerName);
-		const cfg = this.getConfig(containerId, containerName);
+		const cfg = this.updateConfig(containerId, containerName, { provider: 'google-drive' });
+		const adapter = this.getOrCreateGoogleAdapter(containerId, containerName);
 		adapter.setFolderName(cfg.folderName);
 		adapter.setSpace(cfg.googleDriveSpace);
 		adapter.setTokenRefresher(null);
@@ -253,8 +504,8 @@ export class SyncManager {
 			await this.cleanupPendingLinkSession(session.accessToken);
 			throw new Error('Desbloqueá el contenedor antes de vincular la sesión de Google Drive.');
 		}
-		const adapter = this.getOrCreateAdapter(containerId, containerName);
 		const cfg = this.getConfig(containerId, containerName);
+		const adapter = this.getOrCreateGoogleAdapter(containerId, containerName);
 		adapter.setFolderName(cfg.folderName);
 		adapter.setSpace(cfg.googleDriveSpace);
 		adapter.setAccessToken(session.accessToken, session.expiresAt);
@@ -267,6 +518,7 @@ export class SyncManager {
 		} else {
 			adapter.setTokenRefresher(null);
 		}
+		this.providerByContainer = { ...this.providerByContainer, [containerId]: 'google-drive' };
 		this.connectedByContainer = { ...this.connectedByContainer, [containerId]: true };
 		this.sessionExpiredByContainer = { ...this.sessionExpiredByContainer, [containerId]: false };
 		this.errorByContainer = { ...this.errorByContainer, [containerId]: null };
@@ -274,15 +526,36 @@ export class SyncManager {
 
 	async disconnect(containerId: string): Promise<void> {
 		const adapter = this.adapters.get(containerId);
-		const currentToken = adapter?.getAccessToken() ?? null;
-		adapter?.setTokenRefresher(null);
-		adapter?.setAccessToken(null, null);
+		const googleToken =
+			adapter instanceof GoogleDriveAdapter ? (adapter.getAccessToken() ?? null) : null;
+		if (adapter instanceof GoogleDriveAdapter) {
+			adapter.setTokenRefresher(null);
+			adapter.setAccessToken(null, null);
+		} else if (adapter instanceof WebDavAdapter) {
+			adapter.wipeCredentials();
+		} else if (adapter instanceof LocalFolderAdapter) {
+			adapter.setConnected(false);
+		}
+		this.adapters.delete(containerId);
 		this.connectedByContainer = { ...this.connectedByContainer, [containerId]: false };
 		this.sessionExpiredByContainer = { ...this.sessionExpiredByContainer, [containerId]: false };
 		this.statusByContainer = { ...this.statusByContainer, [containerId]: 'idle' };
 		this.errorByContainer = { ...this.errorByContainer, [containerId]: null };
 		this.restoredChecked.delete(containerId);
-		await disconnectGoogleDriveOAuth(containerId, currentToken);
+		await disconnectGoogleDriveOAuth(containerId, googleToken);
+		await clearWebDavCredentials(containerId);
+	}
+
+	private parseAndCheckRemoteMeta(raw: string | null, notFoundMessage: string): VaultMeta {
+		if (!raw) {
+			throw new Error(notFoundMessage);
+		}
+		const vaultMeta = JSON.parse(raw) as VaultMeta;
+		if (!vaultMeta.vaultId || !vaultMeta.salt || !vaultMeta.verifier) {
+			throw new Error('El archivo vault.meta.json remoto no es válido.');
+		}
+		assertVaultFormatCompatible(vaultMeta);
+		return vaultMeta;
 	}
 
 	/**
@@ -314,17 +587,57 @@ export class SyncManager {
 			session.expiresAt,
 		);
 		const raw = await adapter.getText('vault.meta.json');
-		if (!raw) {
-			throw new Error(
-				`No se encontró vault.meta.json en la carpeta "${options.folderName}" de Google Drive.`,
-			);
-		}
-		const vaultMeta = JSON.parse(raw) as VaultMeta;
-		if (!vaultMeta.vaultId || !vaultMeta.salt || !vaultMeta.verifier) {
-			throw new Error('El archivo vault.meta.json remoto no es válido.');
-		}
-		assertVaultFormatCompatible(vaultMeta);
+		const vaultMeta = this.parseAndCheckRemoteMeta(
+			raw,
+			`No se encontró vault.meta.json en la carpeta "${options.folderName}" de Google Drive.`,
+		);
 		return { vaultMeta, session };
+	}
+
+	/**
+	 * Fetches `vault.meta.json` from a local / Syncthing folder on Desktop.
+	 */
+	async fetchRemoteVaultMetaFromLocalFolder(folderPath: string): Promise<VaultMeta> {
+		const trimmed = folderPath.trim();
+		if (!trimmed) {
+			throw new Error('Elegí o ingresá una carpeta local válida.');
+		}
+		const adapter = this.createLocalAdapter(trimmed, true);
+		const raw = await adapter.getText('vault.meta.json');
+		return this.parseAndCheckRemoteMeta(
+			raw,
+			`No se encontró vault.meta.json en "${trimmed}".`,
+		);
+	}
+
+	/**
+	 * Fetches `vault.meta.json` from a WebDAV / Nextcloud folder using temporary credentials.
+	 */
+	async fetchRemoteVaultMetaFromWebDav(options: {
+		url: string;
+		basePath: string;
+		username: string;
+		password: string;
+	}): Promise<VaultMeta> {
+		const adapter = this.createWebDavAdapter(
+			PENDING_LINK_CONTAINER_ID,
+			{
+				url: options.url,
+				basePath: options.basePath,
+				username: options.username,
+				password: options.password,
+			},
+			true,
+		);
+		try {
+			const raw = await adapter.getText('vault.meta.json');
+			return this.parseAndCheckRemoteMeta(
+				raw,
+				`No se encontró vault.meta.json en "${options.basePath || '/'}" del servidor WebDAV.`,
+			);
+		} finally {
+			adapter.wipeCredentials();
+		}
 	}
 
 	async syncNow(
@@ -333,7 +646,12 @@ export class SyncManager {
 		vault: VaultStore,
 	): Promise<SyncSummary | null> {
 		this.assertContainerUnlocked(containerId, vault);
-		if (!this.online) {
+		const cfg = this.getConfig(containerId, containerName);
+		if (this.providerByContainer[containerId] !== cfg.provider) {
+			this.providerByContainer = { ...this.providerByContainer, [containerId]: cfg.provider };
+		}
+
+		if (cfg.provider !== 'local-folder' && !this.online) {
 			this.statusByContainer = { ...this.statusByContainer, [containerId]: 'offline' };
 			return null;
 		}
@@ -342,7 +660,8 @@ export class SyncManager {
 		}
 		const adapter = this.adapters.get(containerId);
 		if (!adapter || !adapter.isConnected()) {
-			throw new Error('Conectá Google Drive primero para sincronizar este contenedor.');
+			const label = getSyncProviderLabel(cfg.provider);
+			throw new Error(`Conectá ${label} primero para sincronizar este contenedor.`);
 		}
 		if (this.statusByContainer[containerId] === 'syncing') return null;
 
@@ -350,8 +669,19 @@ export class SyncManager {
 		this.errorByContainer = { ...this.errorByContainer, [containerId]: null };
 
 		try {
-			const cfg = this.getConfig(containerId, containerName);
-			adapter.setFolderName(cfg.folderName);
+			if (adapter instanceof GoogleDriveAdapter) {
+				adapter.setFolderName(cfg.folderName);
+				adapter.setSpace(cfg.googleDriveSpace);
+			} else if (adapter instanceof LocalFolderAdapter) {
+				if (cfg.localFolderPath) adapter.setFolderPath(cfg.localFolderPath);
+			} else if (adapter instanceof WebDavAdapter) {
+				adapter.updateConfig({
+					baseUrl: cfg.webdavUrl,
+					basePath: cfg.webdavBasePath,
+					username: cfg.webdavUsername,
+				});
+			}
+
 			const result = await vault.syncWithAdapter(adapter, cfg.syncedNodeRevs, cfg.syncedFileEtags);
 
 			this.updateConfig(containerId, containerName, {
@@ -373,7 +703,7 @@ export class SyncManager {
 			this.statusByContainer = { ...this.statusByContainer, [containerId]: 'error' };
 			if (!adapter.isConnected()) {
 				this.connectedByContainer = { ...this.connectedByContainer, [containerId]: false };
-				if (/venci[óo]|expir[óo]|revocada/i.test(message)) {
+				if (/venci[óo]|expir[óo]|revocada|rechazada/i.test(message)) {
 					this.sessionExpiredByContainer = {
 						...this.sessionExpiredByContainer,
 						[containerId]: true,

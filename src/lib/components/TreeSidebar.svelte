@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { syncManager } from '../stores/sync.svelte.js';
+	import { getSyncProviderLabel, syncManager } from '../stores/sync.svelte.js';
 	import type { VaultStore } from '../stores/vault.svelte.js';
 	import type { SortMode } from '../types.js';
 
@@ -28,6 +28,11 @@
 	const syncStatus = $derived(containerId ? syncManager.getStatus(containerId) : 'idle');
 	const syncConnected = $derived(containerId ? syncManager.isConnected(containerId) : false);
 	const syncExpired = $derived(containerId ? syncManager.isSessionExpired(containerId) : false);
+	const syncProvider = $derived(
+		containerId ? syncManager.getProvider(containerId, containerName) : 'google-drive',
+	);
+	const providerLabel = $derived(getSyncProviderLabel(syncProvider));
+	const needsNetwork = $derived(syncProvider !== 'local-folder');
 	const syncSummary = $derived(containerId ? (syncManager.summaryByContainer[containerId] ?? null) : null);
 	const syncError = $derived(containerId ? (syncManager.errorByContainer[containerId] ?? null) : null);
 	const lastSyncAt = $derived(
@@ -387,7 +392,7 @@
 					{#if syncStatus === 'syncing'}
 						<span class="dot syncing"></span>
 						<strong>Sincronizando…</strong>
-					{:else if !syncManager.online}
+					{:else if needsNetwork && !syncManager.online}
 						<span class="dot offline"></span>
 						<strong>Sin conexión</strong>
 					{:else if syncStatus === 'error'}
@@ -412,9 +417,9 @@
 					{:else if lastSyncAt}
 						Última: {formatSyncTime(lastSyncAt)}
 					{:else if syncConnected}
-						Google Drive listo
+						{providerLabel} listo
 					{:else}
-						Configurar Google Drive
+						Configurar {providerLabel}
 					{/if}
 				</span>
 			</button>
@@ -423,7 +428,7 @@
 				<button
 					type="button"
 					class="force-sync-btn"
-					disabled={syncStatus === 'syncing' || !syncManager.online}
+					disabled={syncStatus === 'syncing' || (needsNetwork && !syncManager.online)}
 					onclick={() => void onforcesync?.()}>
 					{syncStatus === 'syncing' ? '↻ Sincronizando…' : '↻ Sincronizar'}
 				</button>

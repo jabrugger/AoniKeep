@@ -5,7 +5,9 @@
 	import { autoBackupManager } from '../stores/autoBackup.svelte.js';
 	import { reminderManager } from '../stores/reminders.svelte.js';
 	import { syncManager } from '../stores/sync.svelte.js';
-	import type { GoogleDriveSpace } from '../sync/types.js';
+	import { isTauriDesktop } from '../sync/googleAuth.js';
+	import { pickLocalSyncFolder } from '../sync/localFolderAdapter.js';
+	import type { GoogleDriveSpace, SyncProvider } from '../sync/types.js';
 
 	interface Props {
 		onclose: () => void;
@@ -22,13 +24,20 @@
 	let newIcon = $state('💼');
 	let nameInput = $state<HTMLInputElement>();
 
-	// Link existing container from Google Drive state
+	// Link existing container from remote sync / local folder state
+	const desktopMode = isTauriDesktop();
+	let linkProvider = $state<Exclude<SyncProvider, 'none'>>('google-drive');
 	let linkName = $state('');
 	let linkIcon = $state('☁️');
 	let linkSpace = $state<GoogleDriveSpace>('appDataFolder');
 	let linkFolder = $state('');
 	let linkClientId = $state('');
 	let linkManualToken = $state('');
+	let linkLocalPath = $state('');
+	let linkWebDavUrl = $state('');
+	let linkWebDavBasePath = $state('');
+	let linkWebDavUser = $state('');
+	let linkWebDavPass = $state('');
 	let linkPassword = $state('');
 	let linking = $state(false);
 	let linkError = $state<string | null>(null);
@@ -45,48 +54,113 @@
 		onclose();
 	}
 
-	async function handleLinkFromDrive(e: SubmitEvent) {
+	async function handlePickLinkFolder() {
+		linkError = null;
+		const selected = await pickLocalSyncFolder();
+		if (selected) linkLocalPath = selected;
+	}
+
+	async function handleLinkRemote(e: SubmitEvent) {
 		e.preventDefault();
 		linkError = null;
-		if (!linkFolder.trim() || !linkPassword) {
-			linkError = 'Completá el nombre de la carpeta en Drive y la clave maestra del contenedor.';
+		if (!linkPassword) {
+			linkError = 'Ingresá la clave maestra del contenedor.';
 			return;
 		}
 		linking = true;
 		let pendingAccessToken: string | null = null;
 		let attached = false;
 		try {
-			const { vaultMeta, session } = await syncManager.fetchRemoteVaultMetaFromGoogleDrive({
-				folderName: linkFolder.trim(),
-				space: linkSpace,
-				googleClientId: linkClientId.trim(),
-				manualToken: linkManualToken.trim() || undefined,
-			});
-			pendingAccessToken = session.accessToken;
+			if (linkProvider === 'local-folder') {
+				const folder = linkLocalPath.trim();
+				if (!folder) {
+					linkError = 'Elegí o ingresá la carpeta local / Syncthing.';
+					return;
+				}
+				const vaultMeta = await syncManager.fetchRemoteVaultMetaFromLocalFolder(folder);
+				await verifyAndUnlockVault(vaultMeta, linkPassword);
+				const tabName =
+					linkName.trim() ||
+					folder
+						.split(/[\\/]/)
+						.filter(Boolean)
+						.pop()
+						?.replace(/^AoniKeep\s*-\s*/i, '') ||
+					'Contenedor local';
+				const { entry, store } = await containers.linkRemoteContainer(
+					tabName,
+					'📁',
+					vaultMeta,
+					linkPassword,
+				);
+				await syncManager.connectLocalFolder(entry.id, entry.name, folder, store);
+				await syncManager.syncNow(entry.id, entry.name, store);
+			} else if (linkProvider === 'webdav') {
+				const url = linkWebDavUrl.trim();
+				const user = linkWebDavUser.trim();
+				const basePath = linkWebDavBasePath.trim();
+				if (!url || !user || !linkWebDavPass) {
+					linkError = 'Completá URL WebDAV, usuario y contraseña.';
+					return;
+				}
+				const vaultMeta = await syncManager.fetchRemoteVaultMetaFromWebDav({
+					url,
+					basePath,
+					username: user,
+					password: linkWebDavPass,
+				});
+				await verifyAndUnlockVault(vaultMeta, linkPassword);
+				const tabName =
+					linkName.trim() || basePath.replace(/^AoniKeep\s*-\s*/i, '') || 'Contenedor WebDAV';
+				const { entry, store } = await containers.linkRemoteContainer(
+					tabName,
+					'🌐',
+					vaultMeta,
+					linkPassword,
+				);
+				await syncManager.connectWebDav(
+					entry.id,
+					entry.name,
+					{ url, basePath, username: user, password: linkWebDavPass },
+					store,
+				);
+				await syncManager.syncNow(entry.id, entry.name, store);
+			} else {
+				if (!linkFolder.trim()) {
+					linkError = 'Completá el nombre de la carpeta en Drive.';
+					return;
+				}
+				const { vaultMeta, session } = await syncManager.fetchRemoteVaultMetaFromGoogleDrive({
+					folderName: linkFolder.trim(),
+					space: linkSpace,
+					googleClientId: linkClientId.trim(),
+					manualToken: linkManualToken.trim() || undefined,
+				});
+				pendingAccessToken = session.accessToken;
 
-			// Verify master password before creating the local container
-			await verifyAndUnlockVault(vaultMeta, linkPassword);
+				// Verify master password before creating the local container
+				await verifyAndUnlockVault(vaultMeta, linkPassword);
 
-			const tabName = linkName.trim() || linkFolder.trim().replace(/^AoniKeep\s*-\s*/i, '');
-			const { entry, store } = await containers.linkRemoteContainer(
-				tabName,
-				linkIcon,
-				vaultMeta,
-				linkPassword,
-			);
+				const tabName = linkName.trim() || linkFolder.trim().replace(/^AoniKeep\s*-\s*/i, '');
+				const { entry, store } = await containers.linkRemoteContainer(
+					tabName,
+					linkIcon,
+					vaultMeta,
+					linkPassword,
+				);
 
-			syncManager.updateConfig(entry.id, entry.name, {
-				provider: 'google-drive',
-				googleClientId: linkClientId.trim(),
-				googleDriveSpace: linkSpace,
-				folderName: linkFolder.trim(),
-				autoSync: true,
-			});
-			await syncManager.attachLinkedSession(entry.id, entry.name, session, store);
-			attached = true;
-			await syncManager.syncNow(entry.id, entry.name, store);
+				syncManager.updateConfig(entry.id, entry.name, {
+					provider: 'google-drive',
+					googleClientId: linkClientId.trim(),
+					googleDriveSpace: linkSpace,
+					folderName: linkFolder.trim(),
+					autoSync: true,
+				});
+				await syncManager.attachLinkedSession(entry.id, entry.name, session, store);
+				attached = true;
+				await syncManager.syncNow(entry.id, entry.name, store);
+			}
 
-			linkPassword = '';
 			linkManualToken = '';
 			onclose();
 		} catch (err) {
@@ -95,6 +169,8 @@
 			}
 			linkError = err instanceof Error ? err.message : 'No se pudo vincular el contenedor.';
 		} finally {
+			linkPassword = '';
+			linkWebDavPass = '';
 			linking = false;
 		}
 	}
@@ -157,7 +233,7 @@
 						class="mode-btn"
 						class:active={mode === 'link'}
 						onclick={() => (mode = 'link')}>
-						☁️ Abrir desde Google Drive
+						☁️ Abrir existente
 					</button>
 				</div>
 			</div>
@@ -189,21 +265,68 @@
 				</div>
 			</form>
 		{:else}
-			<form class="create-box" onsubmit={handleLinkFromDrive}>
+			<form class="create-box" onsubmit={handleLinkRemote}>
 				<div class="section-label">
-					Abrir un contenedor existente sincronizado en Google Drive (con la misma clave maestra)
+					Abrir un contenedor existente sincronizado (con la misma clave maestra)
 				</div>
 				<div class="field-grid">
-					<select bind:value={linkSpace} disabled={linking}>
-						<option value="appDataFolder">🔒 Oculto en Drive (appDataFolder)</option>
-						<option value="drive">📁 Carpeta visible en "Mi unidad"</option>
+					<select bind:value={linkProvider} disabled={linking}>
+						<option value="google-drive">☁️ Google Drive</option>
+						{#if desktopMode}
+							<option value="local-folder">📁 Carpeta local / Syncthing</option>
+						{/if}
+						<option value="webdav">🌐 WebDAV / Nextcloud</option>
 					</select>
-					<input
-						type="text"
-						bind:value={linkFolder}
-						placeholder="Carpeta en Drive (ej: AoniKeep - Personal)"
-						required
-						disabled={linking} />
+
+					{#if linkProvider === 'local-folder'}
+						<div class="inline-picker">
+							<input
+								type="text"
+								bind:value={linkLocalPath}
+								placeholder="Ruta de carpeta Syncthing / local"
+								required
+								disabled={linking} />
+							<button type="button" class="sec-btn" disabled={linking} onclick={() => void handlePickLinkFolder()}>
+								📂
+							</button>
+						</div>
+					{:else if linkProvider === 'webdav'}
+						<input
+							type="url"
+							bind:value={linkWebDavUrl}
+							placeholder="URL WebDAV (https://...)"
+							required
+							disabled={linking} />
+						<input
+							type="text"
+							bind:value={linkWebDavBasePath}
+							placeholder="Subcarpeta (ej: AoniKeep - Personal)"
+							disabled={linking} />
+						<input
+							type="text"
+							bind:value={linkWebDavUser}
+							placeholder="Usuario WebDAV"
+							required
+							disabled={linking} />
+						<input
+							type="password"
+							bind:value={linkWebDavPass}
+							placeholder="Contraseña / App password WebDAV"
+							required
+							disabled={linking} />
+					{:else}
+						<select bind:value={linkSpace} disabled={linking}>
+							<option value="appDataFolder">🔒 Oculto en Drive (appDataFolder)</option>
+							<option value="drive">📁 Carpeta visible en "Mi unidad"</option>
+						</select>
+						<input
+							type="text"
+							bind:value={linkFolder}
+							placeholder="Carpeta en Drive (ej: AoniKeep - Personal)"
+							required
+							disabled={linking} />
+					{/if}
+
 					<input
 						type="text"
 						bind:value={linkName}
@@ -217,23 +340,25 @@
 						disabled={linking} />
 				</div>
 
-				<details class="advanced-box">
-					<summary>Opciones avanzadas</summary>
-					<div class="advanced-body">
-						<input
-							type="text"
-							class="full-input"
-							bind:value={linkClientId}
-							placeholder="Google OAuth Client ID personalizado (opcional)"
-							disabled={linking} />
-						<input
-							type="password"
-							class="full-input"
-							bind:value={linkManualToken}
-							placeholder="O pegar OAuth Bearer Token manual…"
-							disabled={linking} />
-					</div>
-				</details>
+				{#if linkProvider === 'google-drive'}
+					<details class="advanced-box">
+						<summary>Opciones avanzadas</summary>
+						<div class="advanced-body">
+							<input
+								type="text"
+								class="full-input"
+								bind:value={linkClientId}
+								placeholder="Google OAuth Client ID personalizado (opcional)"
+								disabled={linking} />
+							<input
+								type="password"
+								class="full-input"
+								bind:value={linkManualToken}
+								placeholder="O pegar OAuth Bearer Token manual…"
+								disabled={linking} />
+						</div>
+					</details>
+				{/if}
 
 				{#if linkError}
 					<p class="error" role="alert">{linkError}</p>
@@ -241,7 +366,15 @@
 
 				<div class="link-actions">
 					<button type="submit" class="primary-btn" disabled={linking}>
-						{linking ? 'Conectando y descargando…' : '☁️ Conectar y abrir desde Drive'}
+						{#if linking}
+							Conectando y descargando…
+						{:else if linkProvider === 'local-folder'}
+							📁 Conectar y abrir desde carpeta
+						{:else if linkProvider === 'webdav'}
+							🌐 Conectar y abrir desde WebDAV
+						{:else}
+							☁️ Conectar y abrir desde Drive
+						{/if}
 					</button>
 				</div>
 			</form>
@@ -412,6 +545,25 @@
 	.primary-btn:disabled {
 		opacity: 0.55;
 		cursor: wait;
+	}
+
+	.inline-picker {
+		display: flex;
+		gap: 6px;
+	}
+
+	.inline-picker input {
+		flex: 1;
+		min-width: 0;
+	}
+
+	.sec-btn {
+		padding: 7px 10px;
+		border-radius: 8px;
+		border: 1px solid var(--border-subtle);
+		background: var(--bg-surface);
+		color: var(--fg-primary);
+		cursor: pointer;
 	}
 
 	.advanced-box {

@@ -1,6 +1,7 @@
 mod desktop_resident;
 mod google_oauth;
 mod local_backup;
+mod sync_adapters;
 mod updater;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -24,6 +25,20 @@ pub fn run() {
             local_backup::write_local_backup,
             local_backup::list_local_backups,
             local_backup::open_local_backup_folder,
+            sync_adapters::pick_sync_folder,
+            sync_adapters::local_sync_list,
+            sync_adapters::local_sync_get_text,
+            sync_adapters::local_sync_put_text,
+            sync_adapters::local_sync_delete,
+            sync_adapters::webdav_save_credentials,
+            sync_adapters::webdav_has_credentials,
+            sync_adapters::webdav_clear_credentials,
+            sync_adapters::webdav_move_credentials,
+            sync_adapters::webdav_test_connection,
+            sync_adapters::webdav_list,
+            sync_adapters::webdav_get_text,
+            sync_adapters::webdav_put_text,
+            sync_adapters::webdav_delete,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AoniKeep");

@@ -1,7 +1,9 @@
 <script lang="ts">
-	import { syncManager } from '../stores/sync.svelte.js';
+	import { getSyncProviderLabel, syncManager } from '../stores/sync.svelte.js';
 	import type { VaultStore } from '../stores/vault.svelte.js';
 	import { isTauriDesktop } from '../sync/googleAuth.js';
+	import { pickLocalSyncFolder } from '../sync/localFolderAdapter.js';
+	import type { SyncProvider } from '../sync/types.js';
 
 	interface Props {
 		containerId: string;
@@ -14,6 +16,8 @@
 
 	let cfg = $state(syncManager.getConfig('', ''));
 	let manualToken = $state('');
+	let webdavPassword = $state('');
+	let pickingFolder = $state(false);
 	let busy = $state(false);
 	let disconnecting = $state(false);
 	let localError = $state<string | null>(null);
@@ -34,17 +38,52 @@
 	const status = $derived(syncManager.getStatus(containerId));
 	const summary = $derived(syncManager.summaryByContainer[containerId] ?? null);
 	const syncError = $derived(localError ?? syncManager.errorByContainer[containerId] ?? null);
+	const providerLabel = $derived(getSyncProviderLabel(cfg.provider));
+	const needsNetwork = $derived(cfg.provider !== 'local-folder');
+	const isInsecureWebDav = $derived(
+		cfg.provider === 'webdav' && (cfg.webdavUrl ?? '').trim().toLowerCase().startsWith('http://'),
+	);
 
 	function saveFields() {
 		cfg = syncManager.updateConfig(containerId, containerName, {
+			provider: cfg.provider,
 			googleClientId: cfg.googleClientId,
 			googleDriveSpace: cfg.googleDriveSpace,
 			folderName: cfg.folderName,
+			localFolderPath: cfg.localFolderPath,
+			webdavUrl: cfg.webdavUrl,
+			webdavUsername: cfg.webdavUsername,
+			webdavBasePath: cfg.webdavBasePath,
 			autoSync: cfg.autoSync,
 		});
 	}
 
-	async function handleConnect() {
+	function handleProviderChange(e: Event) {
+		const nextProvider = (e.currentTarget as HTMLSelectElement).value as SyncProvider;
+		localError = null;
+		webdavPassword = '';
+		cfg = syncManager.updateConfig(containerId, containerName, {
+			provider: nextProvider,
+		});
+	}
+
+	async function handlePickLocalFolder() {
+		localError = null;
+		pickingFolder = true;
+		try {
+			const selected = await pickLocalSyncFolder();
+			if (selected) {
+				cfg.localFolderPath = selected;
+				saveFields();
+			}
+		} catch (err) {
+			localError = err instanceof Error ? err.message : 'No se pudo abrir el selector de carpetas.';
+		} finally {
+			pickingFolder = false;
+		}
+	}
+
+	async function handleConnectGoogle() {
 		localError = null;
 		saveFields();
 		busy = true;
@@ -52,6 +91,50 @@
 			await syncManager.connectGoogleDrive(containerId, containerName, vault);
 		} catch (err) {
 			localError = err instanceof Error ? err.message : 'No se pudo conectar con Google Drive.';
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleConnectLocalFolder() {
+		localError = null;
+		saveFields();
+		busy = true;
+		try {
+			await syncManager.connectLocalFolder(
+				containerId,
+				containerName,
+				cfg.localFolderPath ?? '',
+				vault,
+			);
+			cfg = syncManager.getConfig(containerId, containerName);
+		} catch (err) {
+			localError = err instanceof Error ? err.message : 'No se pudo conectar la carpeta local.';
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleConnectWebDav() {
+		localError = null;
+		saveFields();
+		busy = true;
+		try {
+			await syncManager.connectWebDav(
+				containerId,
+				containerName,
+				{
+					url: cfg.webdavUrl ?? '',
+					basePath: cfg.webdavBasePath ?? `AoniKeep - ${containerName}`,
+					username: cfg.webdavUsername ?? '',
+					password: webdavPassword,
+				},
+				vault,
+			);
+			webdavPassword = '';
+			cfg = syncManager.getConfig(containerId, containerName);
+		} catch (err) {
+			localError = err instanceof Error ? err.message : 'No se pudo conectar al servidor WebDAV.';
 		} finally {
 			busy = false;
 		}
@@ -70,6 +153,7 @@
 
 	async function handleDisconnect() {
 		localError = null;
+		webdavPassword = '';
 		disconnecting = true;
 		try {
 			await syncManager.disconnect(containerId);
@@ -102,7 +186,7 @@
 		class="modal-card"
 		role="dialog"
 		aria-modal="true"
-		aria-label="Sincronización en la nube"
+		aria-label="Sincronización del contenedor"
 		tabindex="-1"
 		onclick={(e) => e.stopPropagation()}
 		onkeydown={(e) => {
@@ -115,63 +199,191 @@
 
 		<div class="modal-body">
 			<div class="e2ee-note">
-				🔐 Todo se cifra con <strong>AES-256-GCM</strong> antes de salir de tu dispositivo. Google Drive solo almacena sobres cifrados opacos.
+				🔐 Todo se cifra con <strong>AES-256-GCM</strong> antes de salir de tu dispositivo. El destino solo almacena sobres cifrados opacos.
 			</div>
 
 			<label class="field">
-				<span>Ubicación en Google Drive</span>
+				<span>Proveedor de sincronización</span>
 				<select
-					bind:value={cfg.googleDriveSpace}
-					disabled={connected}
-					onchange={saveFields}>
-					<option value="appDataFolder">🔒 Oculto (appDataFolder — no aparece en "Mi unidad")</option>
-					<option value="drive">📁 Carpeta visible en "Mi unidad"</option>
+					value={cfg.provider === 'none' ? 'google-drive' : cfg.provider}
+					disabled={connected || busy || disconnecting}
+					onchange={handleProviderChange}>
+					<option value="google-drive">☁️ Google Drive</option>
+					<option value="local-folder">📁 Carpeta local / Syncthing (Windows)</option>
+					<option value="webdav">🌐 WebDAV / Nextcloud</option>
 				</select>
-				{#if cfg.googleDriveSpace === 'appDataFolder'}
+				{#if connected}
 					<small class="space-hint">
-						En modo oculto no podés copiar la carpeta a mano desde Drive, y Google la borra si revocás el acceso de la app desde tu cuenta (tus datos locales y backups `.aonikeep` siguen intactos).
+						Desconectá {providerLabel} si querés cambiar de proveedor para este contenedor.
 					</small>
 				{/if}
 			</label>
 
-			<label class="field">
-				<span>Carpeta en Google Drive (independiente para este contenedor)</span>
-				<input
-					type="text"
-					bind:value={cfg.folderName}
-					onblur={saveFields}
-					placeholder={`AoniKeep - ${containerName}`} />
-			</label>
+			{#if cfg.provider === 'local-folder'}
+				{#if !desktopMode}
+					<div class="warn-banner">
+						La sincronización por carpeta local / Syncthing solo está disponible en la app de escritorio Windows. En navegador usá <strong>Google Drive</strong> o <strong>WebDAV / Nextcloud</strong>.
+					</div>
+				{:else}
+					<div class="field">
+						<span>Carpeta sincronizada (Syncthing, NAS, USB o nube local)</span>
+						<div class="picker-row">
+							<input
+								type="text"
+								bind:value={cfg.localFolderPath}
+								onblur={saveFields}
+								placeholder="C:\Users\vos\Syncthing\AoniKeep - Personal"
+								disabled={busy || connected} />
+							<button
+								type="button"
+								class="sec-btn"
+								disabled={busy || connected || pickingFolder}
+								onclick={() => void handlePickLocalFolder()}>
+								{pickingFolder ? 'Abriendo…' : '📂 Elegir…'}
+							</button>
+						</div>
+						<small class="space-hint">
+							Funciona 100% offline. AoniKeep escribe archivos cifrados de forma atómica e ignora automáticamente archivos temporales o <code>.sync-conflict-</code> de Syncthing.
+						</small>
+					</div>
+				{/if}
+			{:else if cfg.provider === 'webdav'}
+				<label class="field">
+					<span>URL del servidor WebDAV</span>
+					<input
+						type="url"
+						bind:value={cfg.webdavUrl}
+						onblur={saveFields}
+						placeholder="https://nube.ejemplo.com/remote.php/dav/files/usuario"
+						disabled={busy || connected} />
+				</label>
+
+				{#if isInsecureWebDav}
+					<div class="warn-banner">
+						⚠️ Esta URL usa <strong>http://</strong> sin cifrado TLS. Recomendamos usar <strong>https://</strong> salvo en redes locales de confianza.
+					</div>
+				{/if}
+
+				<label class="field">
+					<span>Subcarpeta remota (independiente para este contenedor)</span>
+					<input
+						type="text"
+						bind:value={cfg.webdavBasePath}
+						onblur={saveFields}
+						placeholder={`AoniKeep - ${containerName}`}
+						disabled={busy || connected} />
+				</label>
+
+				<div class="two-col">
+					<label class="field">
+						<span>Usuario</span>
+						<input
+							type="text"
+							bind:value={cfg.webdavUsername}
+							onblur={saveFields}
+							autocomplete="username"
+							placeholder="tu-usuario"
+							disabled={busy || connected} />
+					</label>
+
+					{#if !connected}
+						<label class="field">
+							<span>Contraseña / App password</span>
+							<input
+								type="password"
+								bind:value={webdavPassword}
+								autocomplete="current-password"
+								placeholder="••••••••"
+								disabled={busy} />
+						</label>
+					{/if}
+				</div>
+
+				<small class="space-hint">
+					{#if desktopMode}
+						En Windows, la contraseña se guarda en el Administrador de credenciales del sistema (nunca en <code>localStorage</code>) y solo se usa mientras este contenedor está desbloqueado. Las peticiones pasan por el backend nativo sin restricciones de CORS.
+					{:else}
+						En navegador, la contraseña solo vive en RAM mientras el contenedor está desbloqueado (se borra al bloquear). Tu servidor WebDAV debe habilitar CORS para este origen; si no, usá la app Windows.
+					{/if}
+				</small>
+			{:else}
+				<label class="field">
+					<span>Ubicación en Google Drive</span>
+					<select
+						bind:value={cfg.googleDriveSpace}
+						disabled={connected}
+						onchange={saveFields}>
+						<option value="appDataFolder">🔒 Oculto (appDataFolder — no aparece en "Mi unidad")</option>
+						<option value="drive">📁 Carpeta visible en "Mi unidad"</option>
+					</select>
+					{#if cfg.googleDriveSpace === 'appDataFolder'}
+						<small class="space-hint">
+							En modo oculto no podés copiar la carpeta a mano desde Drive, y Google la borra si revocás el acceso de la app desde tu cuenta (tus datos locales y backups `.aonikeep` siguen intactos).
+						</small>
+					{/if}
+				</label>
+
+				<label class="field">
+					<span>Carpeta en Google Drive (independiente para este contenedor)</span>
+					<input
+						type="text"
+						bind:value={cfg.folderName}
+						onblur={saveFields}
+						placeholder={`AoniKeep - ${containerName}`} />
+				</label>
+			{/if}
 
 			<label class="checkbox-row">
 				<input type="checkbox" bind:checked={cfg.autoSync} onchange={saveFields} />
-				<span>Sincronizar automáticamente al reconectar</span>
+				<span>
+					{needsNetwork
+						? 'Sincronizar automáticamente al reconectar'
+						: 'Sincronizar automáticamente cada pocos minutos'}
+				</span>
 			</label>
 
 			{#if sessionExpired && !connected}
 				<div class="expired-banner">
-					La sesión de Google Drive venció. Hacé clic abajo para reconectar con tu cuenta.
+					La sesión de {providerLabel} venció o fue rechazada. Volvé a conectar para continuar sincronizando.
 				</div>
 			{/if}
 
 			<div class="actions-row">
 				{#if !connected}
-					<button
-						type="button"
-						class="primary-btn"
-						disabled={busy}
-						onclick={() => void handleConnect()}>
-						{#if busy}
-							{desktopMode ? 'Esperando autorización en el navegador…' : 'Conectando…'}
-						{:else}
-							{sessionExpired ? 'Reconectar Google Drive' : 'Conectar Google Drive'}
-						{/if}
-					</button>
+					{#if cfg.provider === 'local-folder'}
+						<button
+							type="button"
+							class="primary-btn"
+							disabled={busy || !desktopMode || !(cfg.localFolderPath ?? '').trim()}
+							onclick={() => void handleConnectLocalFolder()}>
+							{busy ? 'Verificando carpeta…' : 'Conectar carpeta local'}
+						</button>
+					{:else if cfg.provider === 'webdav'}
+						<button
+							type="button"
+							class="primary-btn"
+							disabled={busy || !(cfg.webdavUrl ?? '').trim() || !(cfg.webdavUsername ?? '').trim() || !webdavPassword}
+							onclick={() => void handleConnectWebDav()}>
+							{busy ? 'Verificando servidor…' : sessionExpired ? 'Reconectar WebDAV' : 'Conectar WebDAV'}
+						</button>
+					{:else}
+						<button
+							type="button"
+							class="primary-btn"
+							disabled={busy}
+							onclick={() => void handleConnectGoogle()}>
+							{#if busy}
+								{desktopMode ? 'Esperando autorización en el navegador…' : 'Conectando…'}
+							{:else}
+								{sessionExpired ? 'Reconectar Google Drive' : 'Conectar Google Drive'}
+							{/if}
+						</button>
+					{/if}
 				{:else}
 					<button
 						type="button"
 						class="primary-btn"
-						disabled={busy || disconnecting || status === 'syncing' || !syncManager.online}
+						disabled={busy || disconnecting || status === 'syncing' || (needsNetwork && !syncManager.online)}
 						onclick={() => void handleSyncNow()}>
 						{status === 'syncing' ? 'Sincronizando…' : '🔄 Sincronizar ahora'}
 					</button>
@@ -185,34 +397,36 @@
 				{/if}
 			</div>
 
-			<details class="advanced-box">
-				<summary>Opciones avanzadas</summary>
-				<div class="advanced-body">
-					<label class="field">
-						<span>
-							Google OAuth Client ID personalizado
-							<small>(opcional — alcance <code>{cfg.googleDriveSpace === 'appDataFolder' ? 'drive.appdata' : 'drive.file'}</code>)</small>
-						</span>
-						<input
-							type="text"
-							bind:value={cfg.googleClientId}
-							onblur={saveFields}
-							placeholder="Dejá vacío para usar el Client ID incluido" />
-					</label>
-
-					{#if !connected}
-						<div class="manual-box">
+			{#if cfg.provider === 'google-drive' || cfg.provider === 'none'}
+				<details class="advanced-box">
+					<summary>Opciones avanzadas</summary>
+					<div class="advanced-body">
+						<label class="field">
+							<span>
+								Google OAuth Client ID personalizado
+								<small>(opcional — alcance <code>{cfg.googleDriveSpace === 'appDataFolder' ? 'drive.appdata' : 'drive.file'}</code>)</small>
+							</span>
 							<input
-								type="password"
-								bind:value={manualToken}
-								placeholder="Pegar OAuth Bearer Access Token…" />
-							<button type="button" class="sec-btn" onclick={handleApplyManualToken}>
-								Usar token
-							</button>
-						</div>
-					{/if}
-				</div>
-			</details>
+								type="text"
+								bind:value={cfg.googleClientId}
+								onblur={saveFields}
+								placeholder="Dejá vacío para usar el Client ID incluido" />
+						</label>
+
+						{#if !connected}
+							<div class="manual-box">
+								<input
+									type="password"
+									bind:value={manualToken}
+									placeholder="Pegar OAuth Bearer Access Token…" />
+								<button type="button" class="sec-btn" onclick={handleApplyManualToken}>
+									Usar token
+								</button>
+							</div>
+						{/if}
+					</div>
+				</details>
+			{/if}
 
 			{#if syncError}
 				<p class="error" role="alert">{syncError}</p>
@@ -252,12 +466,13 @@
 
 	.modal-card {
 		width: 100%;
-		max-width: 500px;
+		max-width: 520px;
+		max-height: 92vh;
+		overflow-y: auto;
 		background: var(--bg-sidebar);
 		border: 1px solid var(--border-strong);
 		border-radius: 14px;
 		box-shadow: var(--shadow-md);
-		overflow: hidden;
 	}
 
 	.modal-header {
@@ -311,6 +526,28 @@
 		font-size: 0.88rem;
 	}
 
+	.picker-row {
+		display: flex;
+		gap: 8px;
+	}
+
+	.picker-row input {
+		flex: 1;
+		min-width: 0;
+	}
+
+	.two-col {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+		gap: 10px;
+	}
+
+	.space-hint {
+		font-size: 0.76rem;
+		line-height: 1.4;
+		color: var(--fg-muted);
+	}
+
 	.checkbox-row {
 		display: flex;
 		align-items: center;
@@ -350,15 +587,23 @@
 		color: var(--fg-primary);
 		font-size: 0.84rem;
 		cursor: pointer;
+		white-space: nowrap;
 	}
 
-	.expired-banner {
+	.sec-btn:disabled {
+		opacity: 0.55;
+		cursor: not-allowed;
+	}
+
+	.expired-banner,
+	.warn-banner {
 		padding: 8px 10px;
 		border-radius: 8px;
 		background: color-mix(in srgb, var(--warning) 15%, transparent);
 		border: 1px solid color-mix(in srgb, var(--warning) 40%, transparent);
 		color: var(--fg-primary);
-		font-size: 0.82rem;
+		font-size: 0.8rem;
+		line-height: 1.4;
 	}
 
 	.advanced-box {

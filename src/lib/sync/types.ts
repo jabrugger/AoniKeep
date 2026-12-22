@@ -7,8 +7,10 @@ export interface RemoteFileMeta {
 	etag?: string;
 }
 
+export type SyncProvider = 'none' | 'google-drive' | 'local-folder' | 'webdav';
+
 export interface SyncAdapter {
-	readonly kind: 'google-drive' | 'memory';
+	readonly kind: 'google-drive' | 'local-folder' | 'webdav' | 'memory';
 	isConnected(): boolean;
 	listFiles(): Promise<RemoteFileMeta[]>;
 	getText(path: string): Promise<string | null>;
@@ -76,10 +78,14 @@ export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
 export type GoogleDriveSpace = 'appDataFolder' | 'drive';
 
 export interface ContainerSyncConfig {
-	provider: 'none' | 'google-drive';
+	provider: SyncProvider;
 	googleClientId: string;
 	googleDriveSpace: GoogleDriveSpace;
 	folderName: string;
+	localFolderPath?: string;
+	webdavUrl?: string;
+	webdavUsername?: string;
+	webdavBasePath?: string;
 	autoSync: boolean;
 	intervalMinutes: number;
 	lastSyncAt: number | null;
