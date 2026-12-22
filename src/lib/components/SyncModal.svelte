@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { getSyncProviderLabel, syncManager } from '../stores/sync.svelte.js';
 	import type { VaultStore } from '../stores/vault.svelte.js';
 	import { isTauriDesktop } from '../sync/googleAuth.js';
@@ -24,13 +25,18 @@
 	const desktopMode = isTauriDesktop();
 
 	$effect(() => {
-		if (vault.status !== 'unlocked') {
-			syncManager.suspendSession(containerId);
-			onclose();
-			return;
-		}
-		cfg = syncManager.getConfig(containerId, containerName);
-		void syncManager.restoreSession(containerId, containerName, vault);
+		const status = vault.status;
+		const cid = containerId;
+		const cname = containerName;
+		untrack(() => {
+			if (status !== 'unlocked') {
+				syncManager.suspendSession(cid);
+				onclose();
+				return;
+			}
+			cfg = syncManager.getConfig(cid, cname);
+			void syncManager.restoreSession(cid, cname, vault);
+		});
 	});
 
 	const connected = $derived(syncManager.isConnected(containerId));

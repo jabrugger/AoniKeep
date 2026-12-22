@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { formatFileSize } from '../editor/links.js';
 	import {
 		createAoniKeepBackup,
@@ -52,11 +53,16 @@
 	let autoBusy = $state(false);
 
 	$effect(() => {
-		if (!containerId) return;
-		autoCfg = autoBackupManager.getConfig(containerId);
-		if (desktopMode && tab === 'auto' && autoCfg.folderPath.trim()) {
-			void refreshAutoBackupList();
-		}
+		const cid = containerId;
+		const currentTab = tab;
+		untrack(() => {
+			if (!cid) return;
+			const loaded = autoBackupManager.getConfig(cid);
+			autoCfg = loaded;
+			if (desktopMode && currentTab === 'auto' && loaded.folderPath.trim()) {
+				void refreshAutoBackupList();
+			}
+		});
 	});
 
 	async function refreshAutoBackupList() {

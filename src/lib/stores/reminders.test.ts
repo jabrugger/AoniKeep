@@ -80,4 +80,28 @@ describe('ReminderManager privacy & E2EE calendar storage', () => {
 
 		stop();
 	});
+
+	it('keeps schedule array reference unchanged when syncing identical calendar items', async () => {
+		const manager = new ReminderManager(() => {});
+		const db = new VaultDb(`cal-idem-${crypto.randomUUID()}`);
+		const vault = new VaultStore(db);
+		await vault.createVault('clave-idem-123');
+
+		const now = new Date(2099, 11, 9, 10, 0, 0, 0).getTime();
+		await vault.createCalendarItem({
+			kind: 'event',
+			title: 'Evento estable',
+			date: '2099-12-09',
+			allDay: false,
+			startTime: '12:00',
+			reminderMinutesBefore: 10,
+		});
+
+		manager.syncContainerSchedule('c1', vault.calendarItems, now);
+		const firstRef = manager.schedule;
+		expect(firstRef).toHaveLength(1);
+
+		manager.syncContainerSchedule('c1', vault.calendarItems, now);
+		expect(manager.schedule).toBe(firstRef);
+	});
 });

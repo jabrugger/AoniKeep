@@ -201,7 +201,21 @@ export class ReminderManager {
 			});
 		}
 
-		this.schedule = [...otherContainers, ...nextForContainer];
+		const nextSchedule = [...otherContainers, ...nextForContainer];
+		const unchanged =
+			nextSchedule.length === this.schedule.length &&
+			nextSchedule.every((entry, idx) => {
+				const prev = this.schedule[idx];
+				return (
+					prev.id === entry.id &&
+					prev.containerId === entry.containerId &&
+					prev.fireAt === entry.fireAt &&
+					prev.firedAt === entry.firedAt
+				);
+			});
+		if (unchanged) return;
+
+		this.schedule = nextSchedule;
 		this.persistSchedule();
 	}
 

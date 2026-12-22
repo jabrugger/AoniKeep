@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import '../app.css';
 	import AttachmentsStrip from '../lib/components/AttachmentsStrip.svelte';
 	import CalendarView from '../lib/components/CalendarView.svelte';
@@ -126,16 +126,22 @@
 	});
 
 	$effect(() => {
-		if (activeContainer && activeVault?.status === 'unlocked') {
-			void syncManager.restoreSession(activeContainer.id, activeContainer.name, activeVault);
-			reminderManager.syncContainerSchedule(activeContainer.id, activeVault.calendarItems);
-			if ('__TAURI_INTERNALS__' in window) {
-				void autoBackupManager.runIfDue(activeContainer.id, activeContainer.name, activeVault);
+		const container = activeContainer;
+		const vault = activeVault;
+		const status = vault?.status;
+		const calendarItems = status === 'unlocked' ? vault?.calendarItems : null;
+		untrack(() => {
+			if (container && vault && status === 'unlocked' && calendarItems) {
+				void syncManager.restoreSession(container.id, container.name, vault);
+				reminderManager.syncContainerSchedule(container.id, calendarItems);
+				if ('__TAURI_INTERNALS__' in window) {
+					void autoBackupManager.runIfDue(container.id, container.name, vault);
+				}
+			} else if (container) {
+				syncManager.suspendSession(container.id);
+				syncModalOpen = false;
 			}
-		} else if (activeContainer) {
-			syncManager.suspendSession(activeContainer.id);
-			syncModalOpen = false;
-		}
+		});
 	});
 
 	async function flushPendingSave(): Promise<void> {
