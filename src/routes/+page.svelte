@@ -498,12 +498,6 @@
 			store.lock();
 		}
 	}
-
-	function themeIcon() {
-		if (theme.mode === 'dark') return '🌙';
-		if (theme.mode === 'light') return '☀️';
-		return '🖥️';
-	}
 </script>
 
 <div class="app-shell">
@@ -515,6 +509,7 @@
 		{#if !focusMode}
 			<ContainerTabBar
 				onbeforechange={flushPendingSave}
+				onopennotifications={() => (notificationsOpen = true)}
 				onopenmanager={() => {
 					flushPendingSave();
 					containerManagerOpen = true;
@@ -630,23 +625,6 @@
 							<button
 								type="button"
 								class="top-btn"
-								class:update-dot={reminderManager.unreadCount > 0}
-								title="Notificaciones y recordatorios"
-								onclick={() => (notificationsOpen = true)}>
-								🔔{#if reminderManager.unreadCount > 0} ({reminderManager.unreadCount}){/if}
-							</button>
-							{#if activeView === 'notes' && activeVault.selectedNode}
-								<button
-									type="button"
-									class="top-btn"
-									title="Modo foco sin distracciones (Ctrl+Shift+M)"
-									onclick={() => (focusMode = true)}>
-									⛶ <span class="btn-label">Foco</span>
-								</button>
-							{/if}
-							<button
-								type="button"
-								class="top-btn"
 								title="Salto rápido a nota, #etiqueta o acción (Ctrl+K)"
 								onclick={() => {
 									flushPendingSave();
@@ -664,10 +642,22 @@
 								}}>
 								🔍 <span class="btn-label">Buscar</span>
 							</button>
+							{#if activeView === 'notes' && activeVault.selectedNode}
+								<button
+									type="button"
+									class="top-btn"
+									title="Modo foco sin distracciones (Ctrl+Shift+M)"
+									onclick={() => (focusMode = true)}>
+									⛶ <span class="btn-label">Foco</span>
+								</button>
+							{/if}
+
+							<span class="topbar-sep" aria-hidden="true"></span>
+
 							<button
 								type="button"
 								class="top-btn"
-								title="Sincronización en la nube (Google Drive)"
+								title="Sincronización en la nube"
 								onclick={() => {
 									flushPendingSave();
 									syncModalOpen = true;
@@ -701,23 +691,6 @@
 									containerHistoryOpen = true;
 								}}>
 								🕒 <span class="btn-label">Historial</span>{#if activeVault.deletedNodes.length > 0} ({activeVault.deletedNodes.length}){/if}
-							</button>
-							<button
-								type="button"
-								class="top-btn"
-								class:update-dot={updateStore.hasBadge}
-								title={updateStore.hasBadge
-									? `Nueva versión ${updateStore.latest} disponible`
-									: 'Buscar actualizaciones'}
-								onclick={() => void updateStore.openDialog()}>
-								{updateStore.hasBadge ? '⬆️ Nueva' : '⬆️'}
-							</button>
-							<button
-								type="button"
-								class="top-btn"
-								title={`Tema: ${theme.mode}`}
-								onclick={() => theme.cycle()}>
-								{themeIcon()}
 							</button>
 							<button
 								type="button"
@@ -1131,15 +1104,16 @@
 		cursor: pointer;
 	}
 
-	.top-btn:hover {
-		background: var(--bg-hover);
+	.topbar-sep {
+		width: 1px;
+		height: 18px;
+		background: var(--border-subtle);
+		flex-shrink: 0;
+		margin: 0 2px;
 	}
 
-	.top-btn.update-dot {
-		border-color: var(--accent);
-		color: var(--accent);
-		background: var(--bg-selected);
-		font-weight: 600;
+	.top-btn:hover {
+		background: var(--bg-hover);
 	}
 
 	.empty-editor {

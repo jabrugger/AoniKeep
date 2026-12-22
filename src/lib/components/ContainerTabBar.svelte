@@ -1,12 +1,22 @@
 <script lang="ts">
 	import { containers } from '../stores/containers.svelte.js';
+	import { reminderManager } from '../stores/reminders.svelte.js';
+	import { theme } from '../stores/theme.svelte.js';
+	import { updateStore } from '../stores/update.svelte.js';
 
 	interface Props {
 		onbeforechange?: () => Promise<void> | void;
 		onopenmanager: () => void;
+		onopennotifications: () => void;
 	}
 
-	let { onbeforechange, onopenmanager }: Props = $props();
+	let { onbeforechange, onopenmanager, onopennotifications }: Props = $props();
+
+	function themeIcon() {
+		if (theme.mode === 'dark') return '🌙';
+		if (theme.mode === 'light') return '☀️';
+		return '🖥️';
+	}
 
 	async function handleSelect(id: string) {
 		if (containers.activeId === id) return;
@@ -68,18 +78,49 @@
 		</button>
 	</div>
 
-	{#if containers.openTabs.length > 1}
+	<div class="app-actions" role="group" aria-label="Acciones de la aplicación">
+		{#if containers.openTabs.length > 1}
+			<button
+				type="button"
+				class="app-btn lock-all-btn"
+				title="Bloquear todos los contenedores"
+				onclick={async () => {
+					await onbeforechange?.();
+					containers.lockAll();
+				}}>
+				🔒 Todo
+			</button>
+			<span class="app-sep" aria-hidden="true"></span>
+		{/if}
 		<button
 			type="button"
-			class="lock-all-btn"
-			title="Bloquear todos los contenedores"
-			onclick={async () => {
-				await onbeforechange?.();
-				containers.lockAll();
-			}}>
-			🔒 Todo
+			class="app-btn"
+			class:accent-dot={reminderManager.unreadCount > 0}
+			title="Notificaciones y recordatorios"
+			aria-label="Notificaciones y recordatorios"
+			onclick={onopennotifications}>
+			🔔{#if reminderManager.unreadCount > 0} ({reminderManager.unreadCount}){/if}
 		</button>
-	{/if}
+		<button
+			type="button"
+			class="app-btn"
+			title={`Tema: ${theme.mode}`}
+			aria-label={`Cambiar tema (${theme.mode})`}
+			onclick={() => theme.cycle()}>
+			{themeIcon()}
+		</button>
+		<button
+			type="button"
+			class="app-btn"
+			class:accent-dot={updateStore.hasBadge}
+			title={updateStore.hasBadge
+				? `Nueva versión ${updateStore.latest} disponible`
+				: 'Buscar actualizaciones'}
+			aria-label="Buscar actualizaciones"
+			onclick={() => void updateStore.openDialog()}>
+			{updateStore.hasBadge ? '⬆️ Nueva' : '⬆️'}
+		</button>
+	</div>
 </div>
 
 <style>
@@ -192,19 +233,53 @@
 		color: var(--fg-primary);
 	}
 
-	.lock-all-btn {
-		padding: 3px 8px;
+	.app-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		flex-shrink: 0;
+	}
+
+	.app-sep {
+		width: 1px;
+		height: 16px;
+		background: var(--border-subtle);
+		margin: 0 2px;
+		flex-shrink: 0;
+	}
+
+	.app-btn {
+		height: 26px;
+		padding: 0 7px;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 3px;
+		white-space: nowrap;
 		border-radius: 6px;
 		border: 1px solid var(--border-subtle);
 		background: var(--bg-surface);
 		color: var(--fg-secondary);
-		font-size: 0.74rem;
+		font-size: 0.78rem;
+		line-height: 1;
 		cursor: pointer;
 		flex-shrink: 0;
 	}
 
-	.lock-all-btn:hover {
+	.app-btn:hover {
 		background: var(--bg-hover);
 		color: var(--fg-primary);
+	}
+
+	.app-btn.accent-dot {
+		border-color: var(--accent);
+		color: var(--accent);
+		background: var(--bg-selected);
+		font-weight: 600;
+	}
+
+	.lock-all-btn {
+		padding: 0 8px;
+		font-size: 0.74rem;
 	}
 </style>
