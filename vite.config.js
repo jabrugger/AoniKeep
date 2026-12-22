@@ -12,6 +12,27 @@ export default defineConfig(async () => ({
 			adapter: adapter({
 				fallback: 'index.html',
 			}),
+			csp: {
+				mode: 'hash',
+				directives: {
+					'default-src': ['self'],
+					'script-src': ['self', 'https://accounts.google.com'],
+					'style-src': ['self', 'unsafe-inline'],
+					'img-src': ['self', 'blob:', 'data:'],
+					'connect-src': [
+						'self',
+						'ipc:',
+						'http://ipc.localhost',
+						'https://www.googleapis.com',
+						'https://accounts.google.com',
+						'https://oauth2.googleapis.com',
+						'https:',
+					],
+					'frame-src': ['https://accounts.google.com'],
+					'object-src': ['none'],
+					'base-uri': ['self'],
+				},
+			},
 		}),
 	],
 	clearScreen: false,
