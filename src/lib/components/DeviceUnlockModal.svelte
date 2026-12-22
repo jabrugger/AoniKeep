@@ -277,7 +277,7 @@
 
 			<section class="card-section">
 				<div class="section-head">
-					<h4>PIN rápido (estilo Bitwarden)</h4>
+					<h4>PIN rápido</h4>
 					<span class="badge" class:active={vault.hasDevicePin}>
 						{vault.hasDevicePin ? 'Activo' : 'Desactivado'}
 					</span>

@@ -230,7 +230,7 @@ export class VaultStore {
 		const welcome = await this.createNode(null, 'Bienvenido a AoniKeep', {
 			icon: '🌲',
 			initialContent:
-				'# Bienvenido a AoniKeep\n\nTu bóveda cifrada de extremo a extremo está lista.\n\n- Creá sub-nodos infinitos desde el árbol lateral (estilo CherryTree).\n- Marcá notas sensibles como **Protegidas** para bloquear su vista previa.\n- Todo se cifra localmente antes de guardarse.',
+				'# Bienvenido a AoniKeep\n\nTu bóveda cifrada de extremo a extremo está lista.\n\n- Creá sub-notas anidadas sin límite desde el árbol lateral.\n- Marcá notas sensibles como **Protegidas** para bloquear su vista previa.\n- Todo se cifra localmente antes de guardarse.',
 		});
 		await this.selectNode(welcome.id);
 	}
