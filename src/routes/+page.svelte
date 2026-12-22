@@ -641,7 +641,7 @@
 									class="top-btn"
 									title="Modo foco sin distracciones (Ctrl+Shift+M)"
 									onclick={() => (focusMode = true)}>
-									⛶ Foco
+									⛶ <span class="btn-label">Foco</span>
 								</button>
 							{/if}
 							<button
@@ -652,7 +652,7 @@
 									flushPendingSave();
 									quickJumpOpen = true;
 								}}>
-								⚡ Ir a…
+								⚡ <span class="btn-label">Ir a…</span>
 							</button>
 							<button
 								type="button"
@@ -662,7 +662,7 @@
 									flushPendingSave();
 									globalSearchOpen = true;
 								}}>
-								🔍 Buscar
+								🔍 <span class="btn-label">Buscar</span>
 							</button>
 							<button
 								type="button"
@@ -700,7 +700,7 @@
 									flushPendingSave();
 									containerHistoryOpen = true;
 								}}>
-								🕒 Historial{#if activeVault.deletedNodes.length > 0} ({activeVault.deletedNodes.length}){/if}
+								🕒 <span class="btn-label">Historial</span>{#if activeVault.deletedNodes.length > 0} ({activeVault.deletedNodes.length}){/if}
 							</button>
 							<button
 								type="button"
@@ -727,7 +727,7 @@
 									flushPendingSave();
 									deviceUnlockOpen = true;
 								}}>
-								🔑 Acceso
+								🔑 <span class="btn-label">Acceso</span>
 							</button>
 							<button
 								type="button"
@@ -737,7 +737,7 @@
 									await flushPendingSave();
 									activeVault.lock();
 								}}>
-								🔒 Bloquear
+								🔒 <span class="btn-label">Bloquear</span>
 							</button>
 						</div>
 					</header>
@@ -1050,13 +1050,13 @@
 	}
 
 	.topbar {
-		height: 46px;
-		padding: 0 12px;
+		min-height: 44px;
+		padding: 6px 10px;
 		border-bottom: 1px solid var(--border-subtle);
 		background: var(--bg-sidebar);
 		display: flex;
 		align-items: center;
-		gap: 10px;
+		gap: 8px;
 		flex-shrink: 0;
 	}
 
@@ -1102,16 +1102,32 @@
 	.topbar-actions {
 		display: flex;
 		align-items: center;
-		gap: 6px;
+		gap: 5px;
+		flex-shrink: 0;
+		min-width: 0;
+		overflow-x: auto;
+		scrollbar-width: none;
+	}
+
+	.topbar-actions::-webkit-scrollbar {
+		display: none;
 	}
 
 	.top-btn {
-		padding: 5px 10px;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 4px;
+		white-space: nowrap;
+		flex-shrink: 0;
+		height: 30px;
+		padding: 5px 8px;
 		border-radius: 7px;
 		border: 1px solid var(--border-subtle);
 		background: var(--bg-surface);
 		color: var(--fg-primary);
-		font-size: 0.82rem;
+		font-size: 0.8rem;
+		line-height: 1.2;
 		cursor: pointer;
 	}
 
@@ -1331,6 +1347,7 @@
 
 	.view-switch {
 		display: inline-flex;
+		flex-shrink: 0;
 		gap: 2px;
 		padding: 2px;
 		border-radius: 7px;
@@ -1339,6 +1356,8 @@
 	}
 
 	.view-tab {
+		height: 26px;
+		padding: 3px 8px;
 		border: none;
 		background: transparent;
 	}
@@ -1347,6 +1366,12 @@
 		background: var(--accent, #2563eb);
 		color: #fff;
 		border-radius: 5px;
+	}
+
+	@media (max-width: 1360px) {
+		.btn-label {
+			display: none;
+		}
 	}
 
 	@media (max-width: 768px) {
