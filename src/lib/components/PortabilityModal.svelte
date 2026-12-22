@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { formatFileSize } from '../editor/links.js';
 	import {
 		createAoniKeepBackup,
 		flatBackupToImportedTree,
@@ -17,17 +18,27 @@
 		parseJoplinJex,
 		parseStandardNotesJson,
 	} from '../portability/importers.js';
+	import {
+		autoBackupManager,
+		DEFAULT_AUTO_BACKUP_CONFIG,
+		type AutoBackupConfig,
+		type AutoBackupFrequency,
+		type LocalBackupFileInfo,
+	} from '../stores/autoBackup.svelte.js';
 	import type { VaultStore } from '../stores/vault.svelte.js';
+	import { isTauriDesktop } from '../sync/googleAuth.js';
 
 	interface Props {
 		vault: VaultStore;
+		containerId?: string;
 		containerName: string;
 		onclose: () => void;
 	}
 
-	let { vault, containerName, onclose }: Props = $props();
+	let { vault, containerId = '', containerName, onclose }: Props = $props();
 
-	let tab = $state<'export' | 'import'>('export');
+	const desktopMode = isTauriDesktop();
+	let tab = $state<'export' | 'import' | 'auto'>('export');
 	let includeChildren = $state(true);
 	let backupEncrypted = $state(true);
 	let includeLockedProtected = $state(false);
@@ -35,6 +46,92 @@
 	let busy = $state(false);
 	let statusMsg = $state<string | null>(null);
 	let errorMsg = $state<string | null>(null);
+
+	let autoCfg = $state<AutoBackupConfig>({ ...DEFAULT_AUTO_BACKUP_CONFIG });
+	let autoFiles = $state<LocalBackupFileInfo[]>([]);
+	let autoBusy = $state(false);
+
+	$effect(() => {
+		if (!containerId) return;
+		autoCfg = autoBackupManager.getConfig(containerId);
+		if (desktopMode && tab === 'auto' && autoCfg.folderPath.trim()) {
+			void refreshAutoBackupList();
+		}
+	});
+
+	async function refreshAutoBackupList() {
+		if (!desktopMode || !containerId || !autoCfg.folderPath.trim()) {
+			autoFiles = [];
+			return;
+		}
+		try {
+			autoFiles = await autoBackupManager.listBackups(containerId, containerName);
+		} catch {
+			autoFiles = [];
+		}
+	}
+
+	function saveAutoConfig(patch: Partial<AutoBackupConfig>) {
+		if (!containerId) return;
+		autoCfg = autoBackupManager.updateConfig(containerId, patch);
+	}
+
+	async function handlePickAutoFolder() {
+		errorMsg = null;
+		statusMsg = null;
+		try {
+			const selected = await autoBackupManager.pickFolder();
+			if (selected) {
+				saveAutoConfig({ folderPath: selected });
+				await refreshAutoBackupList();
+			}
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'No se pudo elegir la carpeta.';
+		}
+	}
+
+	async function handleOpenAutoFolder() {
+		errorMsg = null;
+		try {
+			await autoBackupManager.openFolder(autoCfg.folderPath);
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'No se pudo abrir la carpeta.';
+		}
+	}
+
+	async function handleRunAutoBackupNow() {
+		if (!containerId) return;
+		errorMsg = null;
+		statusMsg = null;
+		if (!autoCfg.folderPath.trim()) {
+			errorMsg = 'Elegí una carpeta destino antes de ejecutar el backup.';
+			return;
+		}
+		autoBusy = true;
+		try {
+			saveAutoConfig({ folderPath: autoCfg.folderPath.trim() });
+			const res = await autoBackupManager.runBackupNow(containerId, containerName, vault);
+			autoCfg = autoBackupManager.getConfig(containerId);
+			await refreshAutoBackupList();
+			statusMsg = `Backup guardado: ${res.filename} (${formatFileSize(res.sizeBytes)}${res.prunedCount > 0 ? `, ${res.prunedCount} antigua(s) rotada(s)` : ''}).`;
+		} catch (err) {
+			autoCfg = autoBackupManager.getConfig(containerId);
+			errorMsg = err instanceof Error ? err.message : 'No se pudo ejecutar el backup local.';
+		} finally {
+			autoBusy = false;
+		}
+	}
+
+	function formatBackupTimestamp(ts: number | null): string {
+		if (!ts) return 'Nunca';
+		return new Date(ts).toLocaleString('es-AR', {
+			day: '2-digit',
+			month: '2-digit',
+			year: '2-digit',
+			hour: '2-digit',
+			minute: '2-digit',
+		});
+	}
 
 	function slug(text: string): string {
 		return (text || 'aonikeep')
@@ -222,6 +319,16 @@
 						onclick={() => (tab = 'import')}>
 						Importar notas
 					</button>
+					<button
+						type="button"
+						class="tab-btn"
+						class:active={tab === 'auto'}
+						onclick={() => {
+							tab = 'auto';
+							void refreshAutoBackupList();
+						}}>
+						🛡️ Auto-backup
+					</button>
 				</div>
 			</div>
 			<button type="button" class="close-btn" aria-label="Cerrar" onclick={onclose}>×</button>
@@ -288,7 +395,7 @@
 						</button>
 					</div>
 				</section>
-			{:else}
+			{:else if tab === 'import'}
 				<section class="section">
 					<h3>Importar a este contenedor</h3>
 					<p class="hint">
@@ -307,6 +414,122 @@
 							onchange={handleImportFile} />
 						<span>{busy ? 'Importando…' : '📂 Elegir archivo para importar'}</span>
 					</label>
+				</section>
+			{:else if tab === 'auto'}
+				<section class="section">
+					<h3>Backups automáticos programados (.aonikeep)</h3>
+					{#if !desktopMode}
+						<p class="hint">
+							Los backups automáticos programados en una carpeta local están disponibles en la app de escritorio <strong>Windows (Tauri)</strong>. En la versión Web podés descargar copias cifradas <code>.aonikeep</code> desde la pestaña <em>Exportar y Backup</em>.
+						</p>
+					{:else if !containerId}
+						<p class="hint">Abrí un contenedor para configurar sus backups automáticos.</p>
+					{:else}
+						<p class="hint">
+							🔐 Cada copia se cifra con <strong>AES-256-GCM</strong> usando la clave maestra del contenedor (no se guarda ninguna contraseña en disco). Para restaurarla en el futuro usás tu clave maestra.
+						</p>
+
+						<label class="checkbox-row">
+							<input
+								type="checkbox"
+								checked={autoCfg.enabled}
+								onchange={(e) => saveAutoConfig({ enabled: e.currentTarget.checked })} />
+							<span>Activar backups automáticos programados para este contenedor</span>
+						</label>
+
+						<div class="field-row">
+							<input
+								type="text"
+								class="folder-input"
+								value={autoCfg.folderPath}
+								placeholder="Ej: D:\Backups\AoniKeep"
+								onchange={(e) => {
+									saveAutoConfig({ folderPath: e.currentTarget.value.trim() });
+									void refreshAutoBackupList();
+								}} />
+							<button type="button" class="sec-btn" onclick={() => void handlePickAutoFolder()}>
+								📁 Elegir…
+							</button>
+							<button
+								type="button"
+								class="sec-btn"
+								disabled={!autoCfg.folderPath.trim()}
+								onclick={() => void handleOpenAutoFolder()}>
+								📂 Abrir
+							</button>
+						</div>
+
+						<div class="auto-grid">
+							<label class="field-label">
+								<span>Frecuencia</span>
+								<select
+									value={autoCfg.frequency}
+									onchange={(e) =>
+										saveAutoConfig({
+											frequency: e.currentTarget.value as AutoBackupFrequency,
+										})}>
+									<option value="daily">Diario (cada 24 h)</option>
+									<option value="weekly">Semanal (cada 7 días)</option>
+								</select>
+							</label>
+							<label class="field-label">
+								<span>Retención</span>
+								<select
+									value={String(autoCfg.retentionCount)}
+									onchange={(e) =>
+										saveAutoConfig({ retentionCount: Number(e.currentTarget.value) })}>
+									<option value="3">Últimas 3 copias</option>
+									<option value="5">Últimas 5 copias</option>
+									<option value="7">Últimas 7 copias</option>
+									<option value="14">Últimas 14 copias</option>
+									<option value="30">Últimas 30 copias</option>
+								</select>
+							</label>
+						</div>
+
+						<label class="checkbox-row">
+							<input
+								type="checkbox"
+								checked={autoCfg.includeProtected}
+								onchange={(e) =>
+									saveAutoConfig({ includeProtected: e.currentTarget.checked })} />
+							<span>Incluir notas protegidas (siempre dentro del archivo cifrado)</span>
+						</label>
+
+						<div class="btn-row">
+							<button
+								type="button"
+								class="primary-btn"
+								disabled={autoBusy || !autoCfg.folderPath.trim()}
+								onclick={() => void handleRunAutoBackupNow()}>
+								{autoBusy ? 'Generando backup…' : '💾 Hacer backup ahora'}
+							</button>
+						</div>
+
+						<div class="auto-status">
+							<span><strong>Último backup:</strong> {formatBackupTimestamp(autoCfg.lastBackupAt)}</span>
+							{#if autoCfg.lastBackupFile}
+								<small class="mono">{autoCfg.lastBackupFile}</small>
+							{/if}
+							{#if autoCfg.lastError && !errorMsg}
+								<small class="error-inline">Último error: {autoCfg.lastError}</small>
+							{/if}
+						</div>
+
+						{#if autoFiles.length > 0}
+							<div class="backup-list">
+								<div class="backup-list-head">
+									<span>Copias en carpeta ({autoFiles.length})</span>
+								</div>
+								{#each autoFiles as file (file.path)}
+									<div class="backup-item">
+										<span class="mono">{file.name}</span>
+										<small>{formatFileSize(file.sizeBytes)}</small>
+									</div>
+								{/each}
+							</div>
+						{/if}
+					{/if}
 				</section>
 			{/if}
 
@@ -490,5 +713,99 @@
 		background: color-mix(in srgb, var(--danger) 14%, transparent);
 		color: var(--danger);
 		font-size: 0.84rem;
+	}
+
+	.field-row {
+		display: flex;
+		gap: 6px;
+		align-items: center;
+		flex-wrap: wrap;
+	}
+
+	.folder-input {
+		flex: 1;
+		min-width: 180px;
+		padding: 7px 10px;
+		border-radius: 8px;
+		border: 1px solid var(--border-strong);
+		background: var(--bg-app);
+		color: var(--fg-primary);
+		font-size: 0.84rem;
+	}
+
+	.auto-grid {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 8px;
+	}
+
+	.field-label {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		font-size: 0.78rem;
+		color: var(--fg-secondary);
+	}
+
+	.field-label select {
+		padding: 7px 10px;
+		border-radius: 8px;
+		border: 1px solid var(--border-strong);
+		background: var(--bg-app);
+		color: var(--fg-primary);
+		font-size: 0.84rem;
+	}
+
+	.auto-status {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		font-size: 0.8rem;
+		color: var(--fg-secondary);
+	}
+
+	.error-inline {
+		color: var(--danger);
+	}
+
+	.mono {
+		font-family: Consolas, 'Cascadia Code', monospace;
+		font-size: 0.74rem;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.backup-list {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		max-height: 150px;
+		overflow-y: auto;
+		padding: 8px;
+		border-radius: 8px;
+		border: 1px solid var(--border-subtle);
+		background: var(--bg-app);
+	}
+
+	.backup-list-head {
+		font-size: 0.74rem;
+		font-weight: 600;
+		color: var(--fg-secondary);
+		margin-bottom: 2px;
+	}
+
+	.backup-item {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		color: var(--fg-primary);
+	}
+
+	.backup-item small {
+		color: var(--fg-secondary);
+		flex-shrink: 0;
+		font-size: 0.74rem;
 	}
 </style>

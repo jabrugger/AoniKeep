@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { verifyAndUnlockVault } from '../crypto/vaultCrypto.js';
 	import { containers, type ContainerEntry } from '../stores/containers.svelte.js';
+	import { autoBackupManager } from '../stores/autoBackup.svelte.js';
 	import { reminderManager } from '../stores/reminders.svelte.js';
 	import { syncManager } from '../stores/sync.svelte.js';
 	import type { GoogleDriveSpace } from '../sync/types.js';
@@ -121,6 +122,7 @@
 		if (ok) {
 			await syncManager.disconnect(entry.id).catch(() => {});
 			reminderManager.clearContainer(entry.id);
+			autoBackupManager.clearContainer(entry.id);
 			await containers.deleteContainer(entry.id);
 		}
 	}

@@ -1,5 +1,6 @@
 mod desktop_resident;
 mod google_oauth;
+mod local_backup;
 mod updater;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -19,6 +20,10 @@ pub fn run() {
             desktop_resident::set_desktop_resident_settings,
             desktop_resident::show_main_window,
             desktop_resident::send_native_notification,
+            local_backup::pick_local_backup_folder,
+            local_backup::write_local_backup,
+            local_backup::list_local_backups,
+            local_backup::open_local_backup_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AoniKeep");

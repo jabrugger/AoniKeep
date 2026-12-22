@@ -25,6 +25,7 @@ import {
 	resetDevicePinFailedAttempts,
 	saveDevicePinRecord,
 } from '../storage/devicePinStorage.js';
+import { createAoniKeepBackupWithKey } from '../portability/aonikeepBackup.js';
 import { VaultDb } from '../storage/vaultDb.js';
 import { syncVault } from '../sync/syncEngine.js';
 import type { SyncAdapter, SyncSummary } from '../sync/types.js';
@@ -1350,6 +1351,38 @@ export class VaultStore {
 			if (dec) attachments.push(dec);
 		}
 		return { nodes: eligibleNodes, bodies, attachments, skippedProtectedCount };
+	}
+
+	async createEncryptedBackupWithVaultKey(
+		containerName: string,
+		includeLockedProtected = true,
+	): Promise<{
+		content: string;
+		nodeCount: number;
+		attachmentCount: number;
+		skippedProtectedCount: number;
+	}> {
+		if (!this.key || !this.vaultMeta || this.status !== 'unlocked') {
+			throw new Error('Desbloqueá el contenedor para generar un backup cifrado.');
+		}
+		await this.waitForPendingWrites();
+		const { nodes, bodies, attachments, skippedProtectedCount } =
+			await this.getAllDecryptedDataForBackup(includeLockedProtected);
+		const content = await createAoniKeepBackupWithKey(
+			this.key,
+			this.vaultMeta.salt,
+			this.vaultMeta.iterations,
+			nodes,
+			bodies,
+			containerName,
+			attachments,
+		);
+		return {
+			content,
+			nodeCount: nodes.length,
+			attachmentCount: attachments.length,
+			skippedProtectedCount,
+		};
 	}
 
 	async importAttachmentBytes(

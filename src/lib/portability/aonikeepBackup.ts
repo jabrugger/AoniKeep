@@ -61,14 +61,12 @@ export interface AoniKeepBackupFile {
 	payload?: AoniKeepBackupPayload;
 }
 
-export async function createAoniKeepBackup(
+function buildBackupPayload(
 	nodes: readonly NodeMeta[],
 	bodiesById: ReadonlyMap<string, string>,
 	containerName: string,
-	password?: string,
 	attachments: readonly { meta: AttachmentMeta; bytes: Uint8Array<ArrayBuffer> }[] = [],
-	iterations = DEFAULT_PBKDF2_ITERATIONS,
-): Promise<string> {
+): AoniKeepBackupPayload {
 	const exportedNodes: ExportedNodeRecord[] = nodes
 		.filter((n) => n.deletedAt === null)
 		.map((n) => ({
@@ -96,7 +94,7 @@ export async function createAoniKeepBackup(
 		dataBase64: bytesToBase64(bytes),
 	}));
 
-	const payload: AoniKeepBackupPayload = {
+	return {
 		format: 'aonikeep-backup',
 		version: 1,
 		exportedAt: Date.now(),
@@ -104,6 +102,17 @@ export async function createAoniKeepBackup(
 		nodes: exportedNodes,
 		attachments: exportedAttachments,
 	};
+}
+
+export async function createAoniKeepBackup(
+	nodes: readonly NodeMeta[],
+	bodiesById: ReadonlyMap<string, string>,
+	containerName: string,
+	password?: string,
+	attachments: readonly { meta: AttachmentMeta; bytes: Uint8Array<ArrayBuffer> }[] = [],
+	iterations = DEFAULT_PBKDF2_ITERATIONS,
+): Promise<string> {
+	const payload = buildBackupPayload(nodes, bodiesById, containerName, attachments);
 
 	if (password && password.trim().length > 0) {
 		const salt = randomBytes(16);
@@ -125,6 +134,33 @@ export async function createAoniKeepBackup(
 		version: 1,
 		encrypted: false,
 		payload,
+	};
+	return JSON.stringify(file, null, 2);
+}
+
+/**
+ * Creates an encrypted `.aonikeep` backup directly with an already-unlocked vault `CryptoKey`.
+ * Never requires storing the master password on disk; the resulting file decrypts with the
+ * container's master password via `parseAoniKeepBackup(raw, masterPassword)`.
+ */
+export async function createAoniKeepBackupWithKey(
+	key: CryptoKey,
+	salt: string,
+	iterations: number,
+	nodes: readonly NodeMeta[],
+	bodiesById: ReadonlyMap<string, string>,
+	containerName: string,
+	attachments: readonly { meta: AttachmentMeta; bytes: Uint8Array<ArrayBuffer> }[] = [],
+): Promise<string> {
+	const payload = buildBackupPayload(nodes, bodiesById, containerName, attachments);
+	const envelope = await encryptJson(key, payload);
+	const file: AoniKeepBackupFile = {
+		format: 'aonikeep-backup',
+		version: 1,
+		encrypted: true,
+		salt,
+		iterations,
+		envelope,
 	};
 	return JSON.stringify(file, null, 2);
 }

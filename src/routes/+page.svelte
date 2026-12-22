@@ -30,6 +30,7 @@
 		type TocHeading,
 	} from '../lib/editor/outlineAndBacklinks.js';
 	import type { GlobalSearchHit } from '../lib/search/globalSearch.js';
+	import { autoBackupManager } from '../lib/stores/autoBackup.svelte.js';
 	import { containers } from '../lib/stores/containers.svelte.js';
 	import { reminderManager } from '../lib/stores/reminders.svelte.js';
 	import { syncManager } from '../lib/stores/sync.svelte.js';
@@ -124,6 +125,9 @@
 		if (activeContainer && activeVault?.status === 'unlocked') {
 			void syncManager.restoreSession(activeContainer.id, activeContainer.name, activeVault);
 			reminderManager.syncContainerSchedule(activeContainer.id, activeVault.calendarItems);
+			if ('__TAURI_INTERNALS__' in window) {
+				void autoBackupManager.runIfDue(activeContainer.id, activeContainer.name, activeVault);
+			}
 		} else if (activeContainer) {
 			syncManager.suspendSession(activeContainer.id);
 			syncModalOpen = false;
@@ -205,6 +209,13 @@
 		const autoSyncTimer = setInterval(() => {
 			void runAutoSyncIfDue(false);
 		}, 60_000);
+		const autoBackupTimer = setInterval(() => {
+			if (!('__TAURI_INTERNALS__' in window)) return;
+			const c = containers.activeContainer;
+			const v = containers.activeVault;
+			if (!c || !v || v.status !== 'unlocked') return;
+			void autoBackupManager.runIfDue(c.id, c.name, v);
+		}, 15 * 60_000);
 
 		const onPageHide = () => {
 			void flushPendingSave();
@@ -292,6 +303,7 @@
 			window.removeEventListener('pagehide', onPageHide);
 			window.removeEventListener('beforeunload', onPageHide);
 			clearInterval(autoSyncTimer);
+			clearInterval(autoBackupTimer);
 			unlistenTrayLock?.();
 			cleanupReminders();
 			cleanupLock();
@@ -921,6 +933,7 @@
 			{#if portabilityOpen && activeContainer}
 				<PortabilityModal
 					vault={activeVault}
+					containerId={activeContainer.id}
 					containerName={activeContainer.name}
 					onclose={() => (portabilityOpen = false)} />
 			{/if}
