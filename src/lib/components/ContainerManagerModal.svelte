@@ -384,11 +384,19 @@
 			<div class="section-label">Tus contenedores ({containers.containers.length})</div>
 			{#each containers.containers as entry (entry.id)}
 				{@const isOpen = containers.openTabIds.includes(entry.id)}
+				{@const store = containers.getStore(entry.id)}
+				{@const statusLabel = !isOpen
+					? 'Cerrado'
+					: store?.status === 'unlocked'
+						? '🔓 Desbloqueado'
+						: store?.status === 'uninitialized'
+							? 'Sin configurar'
+							: '🔒 Bloqueado'}
 				<div class="entry-row">
 					<button type="button" class="entry-main" onclick={() => void handleOpen(entry)}>
 						<span>{entry.icon}</span>
 						<span class="entry-name">{entry.name}</span>
-						<span class="entry-badge">{isOpen ? 'Abierto' : 'Cerrado'}</span>
+						<span class="entry-badge">{statusLabel}</span>
 					</button>
 					<button
 						type="button"
