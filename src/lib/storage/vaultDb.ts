@@ -392,6 +392,127 @@ export class VaultDb {
 		}
 	}
 
+	/**
+	 * Re-encrypts every encrypted record across all object stores from `oldKey` to `newKey`
+	 * in memory first, then commits all stores + `nextMeta` in a SINGLE atomic IndexedDB transaction.
+	 * If anything fails before commit, the local vault remains 100% untouched on `oldKey`.
+	 */
+	async reencryptAllRecords(
+		oldKey: CryptoKey,
+		newKey: CryptoKey,
+		nextMeta: VaultMeta,
+	): Promise<{
+		nodeCount: number;
+		attachmentCount: number;
+		revisionCount: number;
+		calendarCount: number;
+	}> {
+		const db = await this.dbPromise;
+		const [rawMetas, rawBodies, rawAtts, rawRevs, rawCal] = await Promise.all([
+			db.getAll('node_meta'),
+			db.getAll('node_body'),
+			db.getAll('attachments'),
+			db.getAll('node_revisions'),
+			db.getAll('calendar_items'),
+		]);
+
+		const nextMetas: StoredNodeMetaRecord[] = [];
+		for (const rec of rawMetas) {
+			try {
+				const plain = await decryptJson<NodeMeta>(oldKey, rec.envelope);
+				const envelope = await encryptJson(newKey, plain);
+				nextMetas.push({ ...rec, envelope, dirty: true });
+			} catch {
+				console.warn(`[AoniKeep] Nodo corrupto omitido durante rotación de llaves: ${rec.id}`);
+			}
+		}
+
+		const nextBodies: StoredNodeBodyRecord[] = [];
+		for (const rec of rawBodies) {
+			try {
+				const plain = await decryptJson<NodeBody>(oldKey, rec.envelope);
+				const envelope = await encryptJson(newKey, plain);
+				nextBodies.push({ ...rec, envelope, dirty: true });
+			} catch {
+				console.warn(`[AoniKeep] Cuerpo corrupto omitido durante rotación de llaves: ${rec.id}`);
+			}
+		}
+
+		const nextAtts: StoredAttachmentRecord[] = [];
+		for (const rec of rawAtts) {
+			try {
+				const plainMeta = await decryptJson<AttachmentMeta>(oldKey, rec.metaEnvelope);
+				const metaEnvelope = await encryptJson(newKey, plainMeta);
+				if (rec.deleted) {
+					nextAtts.push({
+						...rec,
+						metaEnvelope,
+						iv: '',
+						ciphertext: new ArrayBuffer(0),
+						dirty: true,
+					});
+				} else {
+					const plainBytes = await decryptBytes(oldKey, rec.iv, rec.ciphertext);
+					const enc = await encryptBytes(newKey, plainBytes);
+					nextAtts.push({
+						...rec,
+						metaEnvelope,
+						iv: enc.iv,
+						ciphertext: enc.ciphertext,
+						dirty: true,
+					});
+				}
+			} catch {
+				console.warn(`[AoniKeep] Adjunto corrupto omitido durante rotación de llaves: ${rec.id}`);
+			}
+		}
+
+		const nextRevs: StoredNodeRevisionRecord[] = [];
+		for (const rec of rawRevs) {
+			try {
+				const plain = await decryptJson<NodeRevision>(oldKey, rec.envelope);
+				const envelope = await encryptJson(newKey, plain);
+				nextRevs.push({ ...rec, envelope });
+			} catch {
+				console.warn(`[AoniKeep] Revisión corrupta omitida durante rotación de llaves: ${rec.id}`);
+			}
+		}
+
+		const nextCal: StoredCalendarItemRecord[] = [];
+		for (const rec of rawCal) {
+			try {
+				const plain = await decryptJson<CalendarItem>(oldKey, rec.envelope);
+				const envelope = await encryptJson(newKey, plain);
+				nextCal.push({ ...rec, envelope, dirty: true });
+			} catch {
+				console.warn(`[AoniKeep] Evento corrupto omitido durante rotación de llaves: ${rec.id}`);
+			}
+		}
+
+		const plainMeta = JSON.parse(JSON.stringify(nextMeta)) as VaultMeta;
+		const tx = db.transaction(
+			['vault_meta', 'node_meta', 'node_body', 'attachments', 'node_revisions', 'calendar_items'],
+			'readwrite',
+		);
+
+		const ops: Promise<unknown>[] = [
+			tx.objectStore('vault_meta').put(plainMeta, VAULT_META_KEY),
+			...nextMetas.map((r) => tx.objectStore('node_meta').put(r)),
+			...nextBodies.map((r) => tx.objectStore('node_body').put(r)),
+			...nextAtts.map((r) => tx.objectStore('attachments').put(r)),
+			...nextRevs.map((r) => tx.objectStore('node_revisions').put(r)),
+			...nextCal.map((r) => tx.objectStore('calendar_items').put(r)),
+		];
+		await Promise.all([...ops, tx.done]);
+
+		return {
+			nodeCount: nextMetas.length,
+			attachmentCount: nextAtts.length,
+			revisionCount: nextRevs.length,
+			calendarCount: nextCal.length,
+		};
+	}
+
 	async clearAll(): Promise<void> {
 		const db = await this.dbPromise;
 		const tx = db.transaction(

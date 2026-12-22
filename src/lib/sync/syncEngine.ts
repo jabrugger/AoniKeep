@@ -5,6 +5,7 @@ import {
 	CURRENT_VAULT_FORMAT_VERSION,
 	decryptJson,
 	encryptJson,
+	VaultKeyRotatedRemotelyError,
 } from '../crypto/vaultCrypto.js';
 import type { VaultDb } from '../storage/vaultDb.js';
 import type {
@@ -174,6 +175,118 @@ export async function syncVault(
 				'La carpeta remota pertenece a otro contenedor (vaultId distinto). Usá una carpeta separada por contenedor.',
 			);
 		}
+		const localKeyGen = localVaultMeta.keyGeneration ?? 1;
+		const remoteKeyGen = remoteVault.keyGeneration ?? 1;
+
+		// Case A: Remote key was rotated on another device -> refuse immediately without touching remote files.
+		if (remoteKeyGen > localKeyGen) {
+			throw new VaultKeyRotatedRemotelyError(remoteKeyGen, localKeyGen);
+		}
+
+		// Case B: Local key was rotated -> full re-push of all re-encrypted envelopes BEFORE updating vault.meta.json.
+		if (localKeyGen > remoteKeyGen) {
+			const rotatedEtags: Record<string, string> = {};
+			const localMetaRecords = await db.getAllRawNodeMetaRecords();
+			for (const metaRec of localMetaRecords) {
+				const bodyRec = metaRec.purged ? undefined : await db.getRawNodeBodyRecord(metaRec.id);
+				const metaObj = await decryptJson<NodeMeta>(key, metaRec.envelope);
+				const bodyObj = bodyRec ? await decryptJson<NodeBody>(key, bodyRec.envelope) : null;
+				const effectiveRev = Math.max(metaObj.rev, bodyObj?.rev ?? 0);
+				let metaEnvelope = metaRec.envelope;
+				const wantPurged = Boolean(metaRec.purged);
+				if (effectiveRev !== metaObj.rev || Boolean(metaObj.purged) !== wantPurged) {
+					metaObj.rev = effectiveRev;
+					metaObj.purged = wantPurged;
+					metaEnvelope = await encryptJson(key, metaObj);
+				}
+				const bundle: RemoteNodeBundle = {
+					version: 1,
+					id: metaRec.id,
+					rev: effectiveRev,
+					writeId: globalThis.crypto.randomUUID(),
+					updatedAt: Math.max(metaRec.updatedAt, bodyRec?.updatedAt ?? 0),
+					deleted: metaRec.deleted,
+					purged: wantPurged,
+					metaEnvelope,
+					bodyEnvelope: wantPurged ? null : (bodyRec?.envelope ?? null),
+				};
+				await adapter.putText(nodePath(metaRec.id), JSON.stringify(bundle));
+				if (metaRec.dirty) {
+					await db.putRawNodeMetaRecord({ ...metaRec, envelope: metaEnvelope, dirty: false });
+				}
+				if (bodyRec?.dirty) {
+					await db.putRawNodeBodyRecord({ ...bodyRec, dirty: false });
+				}
+				syncedNodeRevs[metaRec.id] = effectiveRev;
+				summary.pushedNodes++;
+			}
+
+			const localBlobs = await db.getAllRawAttachmentRecords();
+			for (const localRec of localBlobs) {
+				const bundle: RemoteAttachmentBundle = localRec.deleted
+					? {
+							version: 1,
+							id: localRec.id,
+							nodeId: localRec.nodeId,
+							updatedAt: localRec.updatedAt,
+							deleted: true,
+							metaEnvelope: localRec.metaEnvelope,
+							iv: '',
+							ct: '',
+						}
+					: {
+							version: 1,
+							id: localRec.id,
+							nodeId: localRec.nodeId,
+							updatedAt: localRec.updatedAt,
+							deleted: false,
+							metaEnvelope: localRec.metaEnvelope,
+							iv: localRec.iv,
+							ct: bytesToBase64(new Uint8Array(localRec.ciphertext)),
+						};
+				await adapter.putText(blobPath(localRec.id), JSON.stringify(bundle));
+				if (localRec.dirty) {
+					await db.putRawAttachmentRecord({ ...localRec, dirty: false });
+				}
+				summary.pushedBlobs++;
+			}
+
+			const localCalRecords = await db.getAllRawCalendarRecords();
+			let pushedCalendar = 0;
+			for (const localRec of localCalRecords) {
+				const localItem = await decryptJson<CalendarItem>(key, localRec.envelope);
+				const bundle: RemoteCalendarBundle = {
+					version: 1,
+					id: localItem.id,
+					rev: localItem.rev,
+					updatedAt: localItem.updatedAt,
+					deleted: localItem.deletedAt !== null,
+					envelope: localRec.envelope,
+				};
+				await adapter.putText(calendarPath(localRec.id), JSON.stringify(bundle));
+				if (localRec.dirty) {
+					await db.markCalendarClean(localRec.id);
+				}
+				pushedCalendar++;
+			}
+			if (pushedCalendar > 0) summary.pushedCalendar = pushedCalendar;
+
+			// Publish new vault.meta.json LAST so interrupted rotations safely retry on the next sync.
+			const rotatedRemoteMeta: VaultMeta = {
+				...localVaultMeta,
+				formatVersion: Math.max(
+					localVaultMeta.formatVersion ?? 1,
+					remoteVault.formatVersion ?? 1,
+					CURRENT_VAULT_FORMAT_VERSION,
+				),
+				keyGeneration: localKeyGen,
+				protectedPinSalt: null,
+				protectedPinHash: null,
+			};
+			await adapter.putText(VAULT_META_PATH, JSON.stringify(rotatedRemoteMeta));
+			return { summary, syncedNodeRevs, syncedFileEtags: rotatedEtags };
+		}
+
 		const targetFormatVersion = Math.max(
 			localVaultMeta.formatVersion ?? 1,
 			remoteVault.formatVersion ?? 1,

@@ -1,17 +1,20 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { isBiometricPlatformAvailable } from '../crypto/biometricUnlock.js';
+	import { generatePassword } from '../crypto/secretsCrypto.js';
 	import { reminderManager } from '../stores/reminders.svelte.js';
+	import { syncManager } from '../stores/sync.svelte.js';
 	import type { VaultStore } from '../stores/vault.svelte.js';
 	import { isTauriDesktop } from '../sync/googleAuth.js';
 
 	interface Props {
 		vault: VaultStore;
+		containerId?: string;
 		containerName: string;
 		onclose: () => void;
 	}
 
-	let { vault, containerName, onclose }: Props = $props();
+	let { vault, containerId = '', containerName, onclose }: Props = $props();
 
 	const desktopMode = isTauriDesktop();
 	const AUTO_LOCK_OPTIONS = [
@@ -42,6 +45,15 @@
 	let bioBusy = $state(false);
 	let bioSuccess = $state<string | null>(null);
 	let bioError = $state<string | null>(null);
+
+	let rotOpen = $state(false);
+	let rotCurrent = $state('');
+	let rotNew = $state('');
+	let rotConfirm = $state('');
+	let rotShowNew = $state(false);
+	let rotBusy = $state(false);
+	let rotSuccess = $state<string | null>(null);
+	let rotError = $state<string | null>(null);
 
 	$effect(() => {
 		if (vault.status !== 'unlocked') {
@@ -147,6 +159,62 @@
 		vault.disableDeviceBiometric();
 		bioError = null;
 		bioSuccess = 'Se quitó el desbloqueo biométrico de este dispositivo.';
+	}
+
+	function handleGenerateRotatedPassword() {
+		const generated = generatePassword({ length: 20 });
+		rotNew = generated;
+		rotConfirm = generated;
+		rotShowNew = true;
+		rotError = null;
+	}
+
+	async function handleCopyRotatedPassword() {
+		if (!rotNew || !navigator.clipboard?.writeText) return;
+		await navigator.clipboard.writeText(rotNew).catch(() => {});
+	}
+
+	async function handleRotateMasterPassword(e: SubmitEvent) {
+		e.preventDefault();
+		rotError = null;
+		rotSuccess = null;
+
+		if (rotNew.length < 8) {
+			rotError = 'La nueva clave maestra debe tener al menos 8 caracteres.';
+			return;
+		}
+		if (rotNew !== rotConfirm) {
+			rotError = 'La nueva clave y su confirmación no coinciden.';
+			return;
+		}
+		if (rotNew === rotCurrent) {
+			rotError = 'La nueva clave maestra debe ser distinta a la actual.';
+			return;
+		}
+
+		rotBusy = true;
+		try {
+			const res = await vault.changeMasterPassword(rotCurrent, rotNew);
+			rotCurrent = '';
+			rotNew = '';
+			rotConfirm = '';
+			rotShowNew = false;
+
+			if (containerId && syncManager.isConnected(containerId)) {
+				try {
+					await syncManager.syncNow(containerId, containerName, vault);
+					rotSuccess = `Clave maestra rotada (llave v${res.keyGeneration}: ${res.nodeCount} nodos, ${res.attachmentCount} adjuntos, ${res.calendarCount} eventos) y sincronizada en Google Drive. Recordá volver a configurar tu PIN/huella.`;
+				} catch {
+					rotSuccess = `Clave maestra rotada localmente (llave v${res.keyGeneration}), pero falló la sincronización inmediata. Sincronizá con Google Drive cuando tengas conexión y volvé a configurar tu PIN/huella.`;
+				}
+			} else {
+				rotSuccess = `Clave maestra rotada (llave v${res.keyGeneration}: ${res.nodeCount} nodos, ${res.attachmentCount} adjuntos, ${res.calendarCount} eventos). Si usás Google Drive, sincronizá para subir los sobres re-cifrados. Recordá volver a configurar tu PIN/huella.`;
+			}
+		} catch (err) {
+			rotError = err instanceof Error ? err.message : 'No se pudo cambiar la clave maestra.';
+		} finally {
+			rotBusy = false;
+		}
 	}
 </script>
 
@@ -330,6 +398,114 @@
 					</form>
 				{/if}
 			</section>
+
+			<section class="card-section">
+				<div class="section-head">
+					<h4>🔄 Cambiar clave maestra (rotación de llaves)</h4>
+					<span class="badge">Llave v{vault.vaultMeta?.keyGeneration ?? 1}</span>
+				</div>
+				<p class="hint">
+					Re-cifra todas las notas, adjuntos, historial y calendario con una nueva clave y un nuevo <code>salt</code>. Borra el PIN/huella de este dispositivo para que los vuelvas a configurar. Si Google Drive está conectado, sube automáticamente los sobres re-cifrados (los demás dispositivos deberán usar la nueva clave).
+				</p>
+
+				{#if !rotOpen}
+					<div class="btn-row">
+						<button type="button" class="secondary-btn" onclick={() => (rotOpen = true)}>
+							Cambiar clave maestra…
+						</button>
+					</div>
+				{:else}
+					<form class="form" onsubmit={handleRotateMasterPassword}>
+						<label class="field">
+							<span>Clave maestra actual</span>
+							<input
+								type="password"
+								bind:value={rotCurrent}
+								autocomplete="current-password"
+								placeholder="••••••••••••"
+								required
+								disabled={rotBusy} />
+						</label>
+
+						<label class="field">
+							<span>Nueva clave maestra (mín. 8 caracteres)</span>
+							<div class="inline-field">
+								<input
+									type={rotShowNew ? 'text' : 'password'}
+									bind:value={rotNew}
+									autocomplete="new-password"
+									placeholder="••••••••••••"
+									minlength="8"
+									required
+									disabled={rotBusy} />
+								<button
+									type="button"
+									class="secondary-btn"
+									title="Generar clave fuerte aleatoria"
+									disabled={rotBusy}
+									onclick={handleGenerateRotatedPassword}>
+									🎲 Generar
+								</button>
+								{#if rotNew}
+									<button
+										type="button"
+										class="secondary-btn"
+										title="Mostrar/ocultar nueva clave"
+										onclick={() => (rotShowNew = !rotShowNew)}>
+										{rotShowNew ? '🙈' : '👁️'}
+									</button>
+									<button
+										type="button"
+										class="secondary-btn"
+										title="Copiar nueva clave"
+										onclick={() => void handleCopyRotatedPassword()}>
+										📋
+									</button>
+								{/if}
+							</div>
+						</label>
+
+						<label class="field">
+							<span>Confirmar nueva clave maestra</span>
+							<input
+								type={rotShowNew ? 'text' : 'password'}
+								bind:value={rotConfirm}
+								autocomplete="new-password"
+								placeholder="Repetí la nueva clave maestra"
+								minlength="8"
+								required
+								disabled={rotBusy} />
+						</label>
+
+						{#if rotError}
+							<div class="msg err" role="alert">{rotError}</div>
+						{/if}
+						{#if rotSuccess}
+							<div class="msg ok" role="status">{rotSuccess}</div>
+						{/if}
+
+						<div class="btn-row">
+							<button type="submit" class="primary-btn" disabled={rotBusy}>
+								{rotBusy ? 'Re-cifrando contenedor…' : 'Rotar llave y guardar'}
+							</button>
+							<button
+								type="button"
+								class="secondary-btn"
+								disabled={rotBusy}
+								onclick={() => {
+									rotOpen = false;
+									rotCurrent = '';
+									rotNew = '';
+									rotConfirm = '';
+									rotShowNew = false;
+									rotError = null;
+								}}>
+								Cancelar
+							</button>
+						</div>
+					</form>
+				{/if}
+			</section>
 		</div>
 	</div>
 </div>
@@ -479,6 +655,7 @@
 	}
 
 	.primary-btn,
+	.secondary-btn,
 	.danger-btn {
 		border-radius: 6px;
 		padding: 0.42rem 0.75rem;
@@ -491,6 +668,23 @@
 		background: var(--accent, #2563eb);
 		border: 1px solid var(--accent, #2563eb);
 		color: #fff;
+	}
+
+	.secondary-btn {
+		background: var(--bg-surface);
+		border: 1px solid var(--border-subtle, var(--border));
+		color: var(--fg-primary);
+	}
+
+	.inline-field {
+		display: flex;
+		gap: 0.4rem;
+		align-items: center;
+	}
+
+	.inline-field input {
+		flex: 1;
+		min-width: 0;
 	}
 
 	.danger-btn {

@@ -8,6 +8,8 @@ export interface VaultMeta {
 	version: 1;
 	/** Monotonic container data/metadata format version. Older apps refuse to open/sync newer formats. */
 	formatVersion?: number;
+	/** Monotonic master-key rotation counter (starts at 1; incremented on each master password change). */
+	keyGeneration?: number;
 	vaultId: string;
 	salt: string;
 	iterations: number;

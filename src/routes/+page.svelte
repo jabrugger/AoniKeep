@@ -928,6 +928,7 @@
 			{#if deviceUnlockOpen && activeContainer}
 				<DeviceUnlockModal
 					vault={activeVault}
+					containerId={activeContainer.id}
 					containerName={activeContainer.name}
 					onclose={() => (deviceUnlockOpen = false)} />
 			{/if}

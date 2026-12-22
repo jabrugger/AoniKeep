@@ -8,7 +8,7 @@ export const SUPPORTED_VAULT_VERSION = 1;
  * Bump this integer whenever a release introduces new container metadata/structures
  * that older app versions would miss or fail to display.
  */
-export const CURRENT_VAULT_FORMAT_VERSION = 4;
+export const CURRENT_VAULT_FORMAT_VERSION = 5;
 const LEGACY_PIN_PBKDF2_ITERATIONS = 100_000;
 const PIN_PBKDF2_ITERATIONS = 600_000;
 const VERIFIER_SENTINEL = 'AONIKEEP_VAULT_V1';
@@ -35,6 +35,20 @@ export class VaultVersionMismatchError extends Error {
 		this.name = 'VaultVersionMismatchError';
 		this.requiredVersion = requiredVersion;
 		this.supportedVersion = supportedVersion;
+	}
+}
+
+export class VaultKeyRotatedRemotelyError extends Error {
+	readonly remoteKeyGeneration: number;
+	readonly localKeyGeneration: number;
+
+	constructor(remoteKeyGeneration: number, localKeyGeneration: number) {
+		super(
+			`La clave maestra de este contenedor fue rotada en otro dispositivo (generación #${remoteKeyGeneration}, local #${localKeyGeneration}). Volvé a vincular el contenedor con la nueva clave maestra para sincronizar.`,
+		);
+		this.name = 'VaultKeyRotatedRemotelyError';
+		this.remoteKeyGeneration = remoteKeyGeneration;
+		this.localKeyGeneration = localKeyGeneration;
 	}
 }
 
@@ -225,6 +239,7 @@ export async function createVaultMeta(
 	const meta: VaultMeta = {
 		version: 1,
 		formatVersion: CURRENT_VAULT_FORMAT_VERSION,
+		keyGeneration: 1,
 		vaultId,
 		salt: bytesToBase64(salt),
 		iterations,
@@ -253,6 +268,37 @@ export async function verifyAndUnlockVault(meta: VaultMeta, password: string): P
 		if (err instanceof InvalidPasswordError) throw err;
 		throw new InvalidPasswordError();
 	}
+}
+
+/**
+ * Derives a fresh vault key with a new random 16-byte salt and builds an updated VaultMeta
+ * with an incremented `keyGeneration` counter for atomic key rotation.
+ */
+export async function rotateVaultMeta(
+	currentMeta: VaultMeta,
+	newPassword: string,
+	options?: { iterations?: number },
+): Promise<{ meta: VaultMeta; key: CryptoKey }> {
+	if (newPassword.length < 8) {
+		throw new Error('La nueva clave maestra debe tener al menos 8 caracteres.');
+	}
+	const iterations = options?.iterations ?? DEFAULT_PBKDF2_ITERATIONS;
+	const salt = randomBytes(16);
+	const key = await deriveVaultKey(newPassword, salt, iterations);
+	const verifier = await encryptJson(key, {
+		sentinel: VERIFIER_SENTINEL,
+		vaultId: currentMeta.vaultId,
+	});
+	const nextMeta: VaultMeta = {
+		...currentMeta,
+		formatVersion: Math.max(currentMeta.formatVersion ?? 1, CURRENT_VAULT_FORMAT_VERSION),
+		keyGeneration: (currentMeta.keyGeneration ?? 1) + 1,
+		salt: bytesToBase64(salt),
+		iterations,
+		verifier,
+		updatedAt: Date.now(),
+	};
+	return { meta: nextMeta, key };
 }
 
 export interface DevicePinRecord {

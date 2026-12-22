@@ -12,6 +12,7 @@ import {
 	createDevicePinRecord,
 	createVaultMeta,
 	CURRENT_VAULT_FORMAT_VERSION,
+	rotateVaultMeta,
 	sha256Hex,
 	unlockVaultWithDevicePin,
 	verifyAndUnlockVault,
@@ -315,6 +316,50 @@ export class VaultStore {
 		const key = await unlockVaultWithBiometric(this.vaultMeta, record);
 		resetDevicePinFailedAttempts(this.vaultMeta.vaultId);
 		await this.finishUnlock(key);
+	}
+
+	async changeMasterPassword(
+		currentPassword: string,
+		newPassword: string,
+		options?: { iterations?: number },
+	): Promise<{
+		keyGeneration: number;
+		nodeCount: number;
+		attachmentCount: number;
+		revisionCount: number;
+		calendarCount: number;
+	}> {
+		if (!this.vaultMeta || !this.key || this.status !== 'unlocked') {
+			throw new Error('Desbloqueá el contenedor para cambiar la clave maestra.');
+		}
+		if (newPassword.length < 8) {
+			throw new Error('La nueva clave maestra debe tener al menos 8 caracteres.');
+		}
+		if (newPassword === currentPassword) {
+			throw new Error('La nueva clave maestra debe ser distinta a la actual.');
+		}
+
+		// Verify current master password before touching any record
+		await verifyAndUnlockVault(this.vaultMeta, currentPassword);
+		await this.waitForPendingWrites();
+
+		const { meta: nextMeta, key: newKey } = await rotateVaultMeta(
+			this.vaultMeta,
+			newPassword,
+			options,
+		);
+		const counts = await this.db.reencryptAllRecords(this.key, newKey, nextMeta);
+
+		this.key = newKey;
+		this.vaultMeta = nextMeta;
+		this.disableDevicePin();
+		this.disableDeviceBiometric();
+		this.resetAutoLock();
+
+		return {
+			keyGeneration: nextMeta.keyGeneration ?? 2,
+			...counts,
+		};
 	}
 
 	private async finishUnlock(key: CryptoKey): Promise<void> {
