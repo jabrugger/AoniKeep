@@ -13,6 +13,7 @@ import {
 	createVaultMeta,
 	CURRENT_VAULT_FORMAT_VERSION,
 	exportRememberedKeyPayload,
+	InvalidPasswordError,
 	rotateVaultMeta,
 	sha256Hex,
 	unlockVaultWithDevicePin,
@@ -504,6 +505,79 @@ export class VaultStore {
 
 		return {
 			keyGeneration: nextMeta.keyGeneration ?? 2,
+			...counts,
+		};
+	}
+
+	async relinkWithRotatedRemoteMeta(
+		oldPassword: string,
+		newPassword: string,
+		remoteMeta: VaultMeta,
+	): Promise<{
+		keyGeneration: number;
+		nodeCount: number;
+		attachmentCount: number;
+		revisionCount: number;
+		calendarCount: number;
+	}> {
+		if (!this.vaultMeta) {
+			throw new Error('No hay bóveda inicializada en este contenedor.');
+		}
+		if (remoteMeta.vaultId !== this.vaultMeta.vaultId) {
+			throw new Error('La metadata remota pertenece a otro contenedor (vaultId distinto).');
+		}
+		assertVaultFormatCompatible(remoteMeta);
+		assertSafePbkdf2Iterations(remoteMeta.iterations);
+
+		const localKeyGen = this.vaultMeta.keyGeneration ?? 1;
+		const remoteKeyGen = remoteMeta.keyGeneration ?? 1;
+		if (remoteKeyGen <= localKeyGen) {
+			throw new Error('La clave maestra remota no es más nueva que la local.');
+		}
+
+		let oldKey: CryptoKey;
+		try {
+			oldKey = await verifyAndUnlockVault(this.vaultMeta, oldPassword);
+		} catch {
+			throw new InvalidPasswordError('Clave maestra anterior incorrecta.');
+		}
+
+		let newKey: CryptoKey;
+		try {
+			newKey = await verifyAndUnlockVault(remoteMeta, newPassword);
+		} catch {
+			throw new InvalidPasswordError('La clave maestra nueva no coincide con la bóveda remota.');
+		}
+
+		await this.waitForPendingWrites();
+
+		const mergedMeta: VaultMeta = {
+			...this.vaultMeta,
+			formatVersion: Math.max(
+				this.vaultMeta.formatVersion ?? 1,
+				remoteMeta.formatVersion ?? 1,
+				CURRENT_VAULT_FORMAT_VERSION,
+			),
+			keyGeneration: remoteKeyGen,
+			salt: remoteMeta.salt,
+			iterations: remoteMeta.iterations,
+			verifier: remoteMeta.verifier,
+			updatedAt: remoteMeta.updatedAt || Date.now(),
+		};
+
+		const counts = await this.db.reencryptAllRecords(oldKey, newKey, mergedMeta, {
+			preserveDirty: true,
+		});
+		await this.db.clearStagedRemoteFiles();
+
+		this.vaultMeta = mergedMeta;
+		this.disableDevicePin();
+		this.disableDeviceBiometric();
+		await this.disableRememberOnDevice();
+		await this.finishUnlock(newKey);
+
+		return {
+			keyGeneration: remoteKeyGen,
 			...counts,
 		};
 	}

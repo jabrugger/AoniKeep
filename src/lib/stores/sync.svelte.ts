@@ -1,6 +1,7 @@
 import {
 	assertVaultFormatCompatible,
 	RemoteChangedDuringRotationError,
+	VaultKeyRotatedRemotelyError,
 } from '../crypto/vaultCrypto.js';
 import {
 	connectGoogleDriveOAuth,
@@ -71,6 +72,9 @@ export class SyncManager {
 	providerByContainer = $state<Record<string, SyncProvider>>({});
 	stagedCountByContainer = $state<Record<string, number>>({});
 	blindSyncingByContainer = $state<Record<string, boolean>>({});
+	keyRotationRequiredByContainer = $state<
+		Record<string, { remoteKeyGen: number; localKeyGen: number } | null>
+	>({});
 	online = $state<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
 
 	private adapters = new Map<string, SyncAdapter>();
@@ -737,6 +741,15 @@ export class SyncManager {
 				...this.stagedCountByContainer,
 				[containerId]: result.stagedTotal,
 			};
+			if (result.keyRotatedRemotely) {
+				this.keyRotationRequiredByContainer = {
+					...this.keyRotationRequiredByContainer,
+					[containerId]: {
+						remoteKeyGen: result.remoteKeyGeneration ?? 2,
+						localKeyGen: result.localKeyGeneration ?? 1,
+					},
+				};
+			}
 			return result;
 		} catch (err) {
 			console.warn(`[AoniKeep] Sync ciego inicial omitido para ${containerName}:`, err);
@@ -764,7 +777,23 @@ export class SyncManager {
 	): Promise<SyncSummary | null> {
 		this.assertContainerUnlocked(containerId, vault);
 		const cfg = this.getConfig(containerId, containerName);
-		const result = await vault.applyStagedSync(cfg.syncedNodeRevs, cfg.syncedFileEtags);
+		let result;
+		try {
+			result = await vault.applyStagedSync(cfg.syncedNodeRevs, cfg.syncedFileEtags);
+		} catch (err) {
+			if (err instanceof VaultKeyRotatedRemotelyError) {
+				this.keyRotationRequiredByContainer = {
+					...this.keyRotationRequiredByContainer,
+					[containerId]: {
+						remoteKeyGen: err.remoteKeyGeneration,
+						localKeyGen: err.localKeyGeneration,
+					},
+				};
+				this.stagedCountByContainer = { ...this.stagedCountByContainer, [containerId]: 0 };
+				this.errorByContainer = { ...this.errorByContainer, [containerId]: err.message };
+			}
+			throw err;
+		}
 		if (!result) {
 			if (this.stagedCountByContainer[containerId]) {
 				this.stagedCountByContainer = { ...this.stagedCountByContainer, [containerId]: 0 };
@@ -847,12 +876,25 @@ export class SyncManager {
 
 			this.summaryByContainer = { ...this.summaryByContainer, [containerId]: result.summary };
 			this.statusByContainer = { ...this.statusByContainer, [containerId]: 'synced' };
+			this.keyRotationRequiredByContainer = {
+				...this.keyRotationRequiredByContainer,
+				[containerId]: null,
+			};
 			this.sessionExpiredByContainer = {
 				...this.sessionExpiredByContainer,
 				[containerId]: false,
 			};
 			return result.summary;
 		} catch (err) {
+			if (err instanceof VaultKeyRotatedRemotelyError) {
+				this.keyRotationRequiredByContainer = {
+					...this.keyRotationRequiredByContainer,
+					[containerId]: {
+						remoteKeyGen: err.remoteKeyGeneration,
+						localKeyGen: err.localKeyGeneration,
+					},
+				};
+			}
 			const message = err instanceof Error ? err.message : 'Error de sincronización';
 			this.errorByContainer = { ...this.errorByContainer, [containerId]: message };
 			this.statusByContainer = { ...this.statusByContainer, [containerId]: 'error' };
@@ -946,6 +988,106 @@ export class SyncManager {
 		} finally {
 			this.rotationInFlight.delete(containerId);
 		}
+	}
+
+	async relinkAfterRemoteKeyRotation(
+		containerId: string,
+		containerName: string,
+		vault: VaultStore,
+		oldPassword: string,
+		newPassword: string,
+	): Promise<{
+		keyGeneration: number;
+		nodeCount: number;
+		attachmentCount: number;
+		revisionCount: number;
+		calendarCount: number;
+	}> {
+		const cfg = this.getConfig(containerId, containerName);
+		const label = getSyncProviderLabel(cfg.provider);
+		if (cfg.provider === 'none') {
+			throw new Error('Este contenedor no tiene un proveedor de sincronización configurado.');
+		}
+		if (cfg.provider !== 'local-folder' && !this.online) {
+			throw new Error(`Sin conexión: conectate para verificar la nueva clave en ${label}.`);
+		}
+
+		// Obtain existing connected adapter or create a temporary one (works even while locked!)
+		let adapter = this.adapters.get(containerId) ?? null;
+		let createdEphemeral = false;
+		if (!adapter || !adapter.isConnected()) {
+			if (cfg.provider === 'local-folder') {
+				const folderPath = (cfg.localFolderPath ?? '').trim();
+				if (!folderPath) throw new Error('No hay carpeta local configurada.');
+				adapter = this.createLocalAdapter(folderPath, true);
+				createdEphemeral = true;
+			} else if (cfg.provider === 'webdav') {
+				const url = (cfg.webdavUrl ?? '').trim();
+				const username = (cfg.webdavUsername ?? '').trim();
+				if (!url || !username) throw new Error('Falta configuración de WebDAV.');
+				const hasCreds = await hasWebDavCredentials(containerId);
+				if (!hasCreds) throw new Error('Reconectá WebDAV primero para obtener la bóveda remota.');
+				adapter = this.createWebDavAdapter(
+					containerId,
+					{
+						url,
+						basePath: (cfg.webdavBasePath ?? `AoniKeep - ${containerName}`).trim(),
+						username,
+						password: null,
+					},
+					true,
+				);
+				createdEphemeral = true;
+			} else {
+				const hasSession = await hasStoredGoogleDriveSession(containerId);
+				if (!hasSession) {
+					throw new Error('Reconectá Google Drive primero para obtener la bóveda remota.');
+				}
+				const gAdapter = new GoogleDriveAdapter(cfg.folderName, null, cfg.googleDriveSpace);
+				this.attachDesktopRefresher(gAdapter, containerId, containerName);
+				adapter = gAdapter;
+				createdEphemeral = true;
+			}
+		}
+
+		let remoteMeta: VaultMeta;
+		try {
+			const rawMeta = await adapter.getText('vault.meta.json');
+			remoteMeta = this.parseAndCheckRemoteMeta(
+				rawMeta,
+				`No se encontró vault.meta.json en ${label}.`,
+			);
+		} finally {
+			if (createdEphemeral) {
+				if (adapter instanceof GoogleDriveAdapter) {
+					adapter.setTokenRefresher(null);
+					adapter.setAccessToken(null, null);
+				} else if (adapter instanceof WebDavAdapter) {
+					adapter.wipeCredentials();
+				} else if (adapter instanceof LocalFolderAdapter) {
+					adapter.setConnected(false);
+				}
+			}
+		}
+
+		const res = await vault.relinkWithRotatedRemoteMeta(oldPassword, newPassword, remoteMeta);
+
+		// Reset cached ETags so we re-pull gen-2 envelopes, while keeping syncedNodeRevs intact!
+		this.updateConfig(containerId, containerName, {
+			syncedFileEtags: {},
+		});
+		this.keyRotationRequiredByContainer = {
+			...this.keyRotationRequiredByContainer,
+			[containerId]: null,
+		};
+		this.errorByContainer = { ...this.errorByContainer, [containerId]: null };
+		this.stagedCountByContainer = { ...this.stagedCountByContainer, [containerId]: 0 };
+
+		await this.restoreSession(containerId, containerName, vault);
+		if (this.isConnected(containerId)) {
+			await this.syncNowInternal(containerId, containerName, vault);
+		}
+		return res;
 	}
 }
 

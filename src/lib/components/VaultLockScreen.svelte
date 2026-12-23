@@ -9,6 +9,8 @@
 		pendingNotificationsCount?: number;
 		blindSyncing?: boolean;
 		stagedCount?: number;
+		keyRotationRequired?: { remoteKeyGen: number; localKeyGen: number } | null;
+		onrelink?: (oldPassword: string, newPassword: string) => Promise<void>;
 	}
 
 	let {
@@ -18,12 +20,17 @@
 		pendingNotificationsCount = 0,
 		blindSyncing = false,
 		stagedCount = 0,
+		keyRotationRequired = null,
+		onrelink,
 	}: Props = $props();
 
 	let password = $state('');
 	let confirmPassword = $state('');
 	let protectedPin = $state('');
 	let devicePin = $state('');
+	let relinkOldPassword = $state('');
+	let relinkNewPassword = $state('');
+	let relinking = $state(false);
 	let rememberOnDevice = $state(false);
 	let unlockMode = $state<'pin' | 'password'>('password');
 	let busy = $state(false);
@@ -64,6 +71,26 @@
 				err instanceof Error ? err.message : 'No se pudo abrir con la llave guardada en este equipo.';
 		} finally {
 			remBusy = false;
+		}
+	}
+
+	async function handleRelink(e: SubmitEvent) {
+		e.preventDefault();
+		if (!onrelink) return;
+		errorMsg = null;
+		if (!relinkOldPassword || !relinkNewPassword) {
+			errorMsg = 'Ingresá la clave maestra anterior y la nueva.';
+			return;
+		}
+		relinking = true;
+		try {
+			await onrelink(relinkOldPassword, relinkNewPassword);
+			relinkOldPassword = '';
+			relinkNewPassword = '';
+		} catch (err) {
+			errorMsg = err instanceof Error ? err.message : 'No se pudo revincular el contenedor.';
+		} finally {
+			relinking = false;
 		}
 	}
 
@@ -147,6 +174,38 @@
 					Buscar actualización
 				</button>
 			</div>
+		{:else if !isSetup && keyRotationRequired && onrelink}
+			<div class="pending-notif-banner" role="alert">
+				🔄 La clave maestra se rotó en otro dispositivo (remota v{keyRotationRequired.remoteKeyGen}, local v{keyRotationRequired.localKeyGen}). Ingresá la clave anterior y la nueva para revincular este equipo sin perder cambios pendientes. Se desactivarán el PIN y la biometría locales.
+			</div>
+			<form class="lock-form" onsubmit={handleRelink}>
+				<label class="field">
+					<span>Clave maestra anterior (de este equipo)</span>
+					<input
+						type="password"
+						bind:value={relinkOldPassword}
+						autocomplete="current-password"
+						placeholder="Ingresá la clave anterior"
+						required
+						disabled={relinking} />
+				</label>
+				<label class="field">
+					<span>Nueva clave maestra (remota)</span>
+					<input
+						type="password"
+						bind:value={relinkNewPassword}
+						autocomplete="new-password"
+						placeholder="Ingresá la clave nueva"
+						required
+						disabled={relinking} />
+				</label>
+				{#if errorMsg}
+					<p class="error" role="alert">{errorMsg}</p>
+				{/if}
+				<button type="submit" class="primary-btn" disabled={relinking}>
+					{relinking ? 'Revinculando y re-cifrando…' : 'Revincular con nueva clave'}
+				</button>
+			</form>
 		{:else}
 		{#if !isSetup && pendingNotificationsCount > 0}
 			<div class="pending-notif-banner" role="status">

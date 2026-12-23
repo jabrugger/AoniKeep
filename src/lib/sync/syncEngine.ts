@@ -179,6 +179,8 @@ export interface BlindSyncResult {
 	downloaded: number;
 	stagedTotal: number;
 	keyRotatedRemotely: boolean;
+	remoteKeyGeneration?: number;
+	localKeyGeneration?: number;
 	timestamp: number;
 }
 
@@ -1174,6 +1176,8 @@ export async function blindSyncLockedVault(
 				downloaded: 1,
 				stagedTotal: await db.countStagedRemoteFiles(),
 				keyRotatedRemotely: true,
+				remoteKeyGeneration: remoteKeyGen,
+				localKeyGeneration: localKeyGen,
 				timestamp,
 			};
 		}

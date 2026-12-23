@@ -646,6 +646,20 @@
 				stagedCount={activeContainer
 					? (syncManager.stagedCountByContainer[activeContainer.id] ?? 0)
 					: 0}
+				keyRotationRequired={activeContainer
+					? (syncManager.keyRotationRequiredByContainer[activeContainer.id] ?? null)
+					: null}
+				onrelink={activeContainer
+					? async (oldPass, newPass) => {
+							await syncManager.relinkAfterRemoteKeyRotation(
+								activeContainer.id,
+								activeContainer.name,
+								activeVault,
+								oldPass,
+								newPass,
+							);
+						}
+					: undefined}
 				pendingNotificationsCount={activeContainer
 					? reminderManager.getUnreadCountForContainer(activeContainer.id)
 					: 0} />

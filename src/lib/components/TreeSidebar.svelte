@@ -30,6 +30,9 @@
 	const syncStatus = $derived(containerId ? syncManager.getStatus(containerId) : 'idle');
 	const syncConnected = $derived(containerId ? syncManager.isConnected(containerId) : false);
 	const syncExpired = $derived(containerId ? syncManager.isSessionExpired(containerId) : false);
+	const keyRotationRequired = $derived(
+		containerId ? (syncManager.keyRotationRequiredByContainer[containerId] ?? null) : null,
+	);
 	const syncProvider = $derived(
 		containerId ? syncManager.getProvider(containerId, containerName) : 'none',
 	);
@@ -394,7 +397,10 @@
 				title={syncError ?? 'Abrir configuración de sincronización'}
 				onclick={() => onopensync?.()}>
 				<span class="sync-state-line">
-					{#if syncStatus === 'syncing'}
+					{#if keyRotationRequired}
+						<span class="dot warn"></span>
+						<strong>Clave rotada</strong>
+					{:else if syncStatus === 'syncing'}
 						<span class="dot syncing"></span>
 						<strong>Sincronizando…</strong>
 					{:else if (syncConnected || syncExpired) && needsNetwork && !syncManager.online}
@@ -418,7 +424,9 @@
 					{/if}
 				</span>
 				<span class="sync-subline">
-					{#if syncError}
+					{#if keyRotationRequired}
+						Revincular con nueva clave
+					{:else if syncError}
 						{syncError}
 					{:else if syncConnected && pendingChanges > 0}
 						{pendingChanges === 1

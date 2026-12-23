@@ -17,6 +17,10 @@
 
 	let cfg = $state(syncManager.getConfig('', ''));
 	let webdavPassword = $state('');
+	let relinkOldPassword = $state('');
+	let relinkNewPassword = $state('');
+	let relinking = $state(false);
+	let relinkSuccess = $state<string | null>(null);
 	let pickingFolder = $state(false);
 	let busy = $state(false);
 	let disconnecting = $state(false);
@@ -40,6 +44,7 @@
 
 	const connected = $derived(syncManager.isConnected(containerId));
 	const sessionExpired = $derived(syncManager.isSessionExpired(containerId));
+	const keyRotationRequired = $derived(syncManager.keyRotationRequiredByContainer[containerId] ?? null);
 	const status = $derived(syncManager.getStatus(containerId));
 	const summary = $derived(syncManager.summaryByContainer[containerId] ?? null);
 	const syncError = $derived(localError ?? syncManager.errorByContainer[containerId] ?? null);
@@ -163,6 +168,7 @@
 
 	async function handleSyncNow() {
 		localError = null;
+		relinkSuccess = null;
 		saveFields();
 		busy = true;
 		try {
@@ -172,6 +178,34 @@
 			localError = err instanceof Error ? err.message : 'Error al sincronizar.';
 		} finally {
 			busy = false;
+		}
+	}
+
+	async function handleRelinkRotatedKey(e: SubmitEvent) {
+		e.preventDefault();
+		localError = null;
+		relinkSuccess = null;
+		if (!relinkOldPassword || !relinkNewPassword) {
+			localError = 'Ingresá la clave maestra anterior y la nueva.';
+			return;
+		}
+		relinking = true;
+		try {
+			const res = await syncManager.relinkAfterRemoteKeyRotation(
+				containerId,
+				containerName,
+				vault,
+				relinkOldPassword,
+				relinkNewPassword,
+			);
+			relinkOldPassword = '';
+			relinkNewPassword = '';
+			cfg = syncManager.getConfig(containerId, containerName);
+			relinkSuccess = `Contenedor revinculado con llave v${res.keyGeneration}. Se conservaron tus cambios pendientes y se desactivaron el PIN/huella locales.`;
+		} catch (err) {
+			localError = err instanceof Error ? err.message : 'No se pudo revincular el contenedor.';
+		} finally {
+			relinking = false;
 		}
 	}
 </script>
@@ -338,6 +372,43 @@
 						: 'Sincronizar automáticamente al iniciar y cada pocos minutos'}
 				</span>
 			</label>
+
+			{#if keyRotationRequired}
+				<form class="relink-box" onsubmit={handleRelinkRotatedKey}>
+					<strong>🔄 La clave maestra se cambió en otro dispositivo</strong>
+					<small>
+						Generación remota: v{keyRotationRequired.remoteKeyGen} (local: v{keyRotationRequired.localKeyGen}).
+						Ingresá tu clave anterior y la nueva para re-cifrar este equipo sin perder cambios pendientes. Se desactivarán el PIN y la biometría locales.
+					</small>
+					<label class="field">
+						<span>Clave maestra anterior (local)</span>
+						<input
+							type="password"
+							bind:value={relinkOldPassword}
+							autocomplete="current-password"
+							placeholder="Clave anterior de este equipo"
+							required
+							disabled={relinking} />
+					</label>
+					<label class="field">
+						<span>Nueva clave maestra (remota)</span>
+						<input
+							type="password"
+							bind:value={relinkNewPassword}
+							autocomplete="new-password"
+							placeholder="Nueva clave definida en el otro equipo"
+							required
+							disabled={relinking} />
+					</label>
+					<button type="submit" class="primary-btn" disabled={relinking}>
+						{relinking ? 'Revinculando y re-cifrando…' : 'Revincular con la nueva clave'}
+					</button>
+				</form>
+			{/if}
+
+			{#if relinkSuccess}
+				<div class="ok-banner" role="status">{relinkSuccess}</div>
+			{/if}
 
 			{#if sessionExpired && !connected}
 				<div class="expired-banner">
@@ -582,6 +653,32 @@
 		border: 1px solid color-mix(in srgb, var(--warning) 40%, transparent);
 		color: var(--fg-primary);
 		font-size: 0.8rem;
+		line-height: 1.4;
+	}
+
+	.ok-banner {
+		padding: 8px 10px;
+		border-radius: 8px;
+		background: color-mix(in srgb, #10b981 15%, transparent);
+		border: 1px solid color-mix(in srgb, #10b981 40%, transparent);
+		color: var(--fg-primary);
+		font-size: 0.8rem;
+		line-height: 1.4;
+	}
+
+	.relink-box {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		padding: 12px;
+		border-radius: 10px;
+		background: color-mix(in srgb, var(--warning) 12%, var(--bg-surface));
+		border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+		font-size: 0.82rem;
+	}
+
+	.relink-box small {
+		color: var(--fg-secondary);
 		line-height: 1.4;
 	}
 

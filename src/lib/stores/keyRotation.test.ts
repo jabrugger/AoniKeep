@@ -344,4 +344,71 @@ describe('Master password change & atomic key rotation (Issue #8)', () => {
 		expect(await devB.getNodeBodyText(noteH.id)).toBe('ok');
 		expect(res.summary.skippedUnreadable).toBe(1);
 	});
+
+	it('Bug 2: relinks stale device with old+new passwords, preserves dirty edits without conflicts, and clears PIN/biometrics', async () => {
+		const { backend } = createLocalBackend();
+		const sync = new SyncManager({ localBackend: backend, isDesktop: () => true });
+		const folder = 'C:\\MockRelink';
+
+		// A creates vault with Q1, Q2, P and syncs
+		const dbA = new VaultDb(`rot2-a-${crypto.randomUUID()}`);
+		const devA = new VaultStore(dbA);
+		await devA.createVault('clave-gen-1');
+		const q1 = await devA.createNode(null, 'Q1', { initialContent: 'q1-orig' });
+		const q2 = await devA.createNode(null, 'Q2', { initialContent: 'q2-orig' });
+		const noteP = await devA.createNode(null, 'P', { initialContent: 'p-orig' });
+		await sync.connectLocalFolder('c-a', 'Personal', folder, devA);
+		await sync.syncNow('c-a', 'Personal', devA);
+
+		// B links on gen 1, syncs, sets local PIN
+		const dbB = new VaultDb(`rot2-b-${crypto.randomUUID()}`);
+		const devB = new VaultStore(dbB);
+		await devB.importRemoteVaultMeta(JSON.parse((await backend.getText(folder, 'vault.meta.json'))!));
+		await devB.unlock('clave-gen-1');
+		await devB.enableDevicePin('clave-gen-1', '1234');
+		expect(devB.hasDevicePin).toBe(true);
+		await sync.connectLocalFolder('c-b', 'Personal', folder, devB);
+		await sync.syncNow('c-b', 'Personal', devB);
+
+		// B goes offline and edits P ONLY (Q1 and Q2 stay clean!)
+		await devB.saveNodeContent(noteP.id, 'p-editada-por-B-offline');
+		await devB.waitForPendingWrites();
+
+		// A edits Q2, syncs, rotates to gen 2, and publishes
+		await devA.saveNodeContent(q2.id, 'q2-editada-por-A');
+		await sync.rotateMasterPasswordWithSync('c-a', 'Personal', devA, 'clave-gen-1', 'clave-gen-2', {
+			iterations: 100_000,
+		});
+
+		// B tries to sync -> VaultKeyRotatedRemotelyError and keyRotationRequiredByContainer flagged!
+		await expect(sync.syncNow('c-b', 'Personal', devB)).rejects.toThrow(VaultKeyRotatedRemotelyError);
+		expect(sync.keyRotationRequiredByContainer['c-b']).toBeTruthy();
+
+		// Reject wrong old password and wrong new password without corrupting B
+		await expect(
+			sync.relinkAfterRemoteKeyRotation('c-b', 'Personal', devB, 'mala-vieja-999', 'clave-gen-2'),
+		).rejects.toThrow(InvalidPasswordError);
+		await expect(
+			sync.relinkAfterRemoteKeyRotation('c-b', 'Personal', devB, 'clave-gen-1', 'mala-nueva-999'),
+		).rejects.toThrow(InvalidPasswordError);
+
+		// Successful relink with (oldPassword, newPassword)
+		await sync.relinkAfterRemoteKeyRotation('c-b', 'Personal', devB, 'clave-gen-1', 'clave-gen-2');
+
+		// Local PIN must be cleared
+		expect(devB.hasDevicePin).toBe(false);
+		expect(devB.vaultMeta?.keyGeneration).toBe(2);
+
+		// B must have A's Q2 edit AND its own pending P edit with ZERO conflicts!
+		expect(await devB.getNodeBodyText(q1.id)).toBe('q1-orig');
+		expect(await devB.getNodeBodyText(q2.id)).toBe('q2-editada-por-A');
+		expect(await devB.getNodeBodyText(noteP.id)).toBe('p-editada-por-B-offline');
+		expect(devB.nodes.some((n) => n.title === 'Conflictos')).toBe(false);
+		expect(sync.summaryByContainer['c-b']?.conflicts ?? 0).toBe(0);
+
+		// Verify clean notes remained clean and P was pushed encrypted with gen 2 so A sees it!
+		await sync.syncNow('c-a', 'Personal', devA);
+		expect(await devA.getNodeBodyText(noteP.id)).toBe('p-editada-por-B-offline');
+		expect(devA.nodes.some((n) => n.title === 'Conflictos')).toBe(false);
+	});
 });

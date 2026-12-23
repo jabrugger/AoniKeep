@@ -471,12 +471,15 @@ export class VaultDb {
 		oldKey: CryptoKey,
 		newKey: CryptoKey,
 		nextMeta: VaultMeta,
+		options?: { preserveDirty?: boolean },
 	): Promise<{
 		nodeCount: number;
 		attachmentCount: number;
 		revisionCount: number;
 		calendarCount: number;
 	}> {
+		const preserveDirty = Boolean(options?.preserveDirty);
+		const nextDirty = (recDirty: boolean) => (preserveDirty ? recDirty : true);
 		const db = await this.dbPromise;
 		const [rawMetas, rawBodies, rawAtts, rawRevs, rawCal] = await Promise.all([
 			db.getAll('node_meta'),
@@ -491,7 +494,7 @@ export class VaultDb {
 			try {
 				const plain = await decryptJson<NodeMeta>(oldKey, rec.envelope);
 				const envelope = await encryptJson(newKey, plain);
-				nextMetas.push({ ...rec, envelope, dirty: true });
+				nextMetas.push({ ...rec, envelope, dirty: nextDirty(rec.dirty) });
 			} catch {
 				console.warn(`[AoniKeep] Nodo corrupto omitido durante rotación de llaves: ${rec.id}`);
 			}
@@ -502,7 +505,7 @@ export class VaultDb {
 			try {
 				const plain = await decryptJson<NodeBody>(oldKey, rec.envelope);
 				const envelope = await encryptJson(newKey, plain);
-				nextBodies.push({ ...rec, envelope, dirty: true });
+				nextBodies.push({ ...rec, envelope, dirty: nextDirty(rec.dirty) });
 			} catch {
 				console.warn(`[AoniKeep] Cuerpo corrupto omitido durante rotación de llaves: ${rec.id}`);
 			}
@@ -519,7 +522,7 @@ export class VaultDb {
 						metaEnvelope,
 						iv: '',
 						ciphertext: new ArrayBuffer(0),
-						dirty: true,
+						dirty: nextDirty(rec.dirty),
 					});
 				} else {
 					const plainBytes = await decryptBytes(oldKey, rec.iv, rec.ciphertext);
@@ -529,7 +532,7 @@ export class VaultDb {
 						metaEnvelope,
 						iv: enc.iv,
 						ciphertext: enc.ciphertext,
-						dirty: true,
+						dirty: nextDirty(rec.dirty),
 					});
 				}
 			} catch {
@@ -553,7 +556,7 @@ export class VaultDb {
 			try {
 				const plain = await decryptJson<CalendarItem>(oldKey, rec.envelope);
 				const envelope = await encryptJson(newKey, plain);
-				nextCal.push({ ...rec, envelope, dirty: true });
+				nextCal.push({ ...rec, envelope, dirty: nextDirty(rec.dirty) });
 			} catch {
 				console.warn(`[AoniKeep] Evento corrupto omitido durante rotación de llaves: ${rec.id}`);
 			}
