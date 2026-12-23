@@ -11,3 +11,6 @@ src-tauri/target/
 .keys/
 .DS_Store
 Thumbs.db
+
+# Pautas de trabajo y notas internas locales (no se suben a GitHub)
+docs/internal/
