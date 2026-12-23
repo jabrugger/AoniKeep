@@ -1,6 +1,6 @@
 {
   "name": "aonikeep",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Offline-first E2EE hierarchical note app inspired by CherryTree, Standard Notes and Joplin",
   "type": "module",
   "scripts": {
@@ -12,6 +12,7 @@
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "checksums": "node scripts/checksums.mjs",
     "updater:keygen": "node scripts/updater-keygen.mjs",
+    "version:bump": "node scripts/bump-version.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

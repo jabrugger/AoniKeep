@@ -269,7 +269,7 @@ fn wait_for_loopback_code(listener: TcpListener, expected_state: String) -> Resu
 fn build_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
-        .user_agent("AoniKeep/0.1.0")
+        .user_agent(concat!("AoniKeep/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("Error creando cliente HTTP: {e}"))
 }

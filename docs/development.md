@@ -39,3 +39,22 @@ En Windows PowerShell, si la política de ejecución bloquea scripts `.ps1`, us�
 - **Corrección de bugs de sincronización o criptografía**: escribir primero un test de regresión que reproduzca el fallo y luego implementar la corrección.
 - **Textos de interfaz**: redactar en español claro y autosuficiente. Evitar comparaciones con aplicaciones de terceros en los textos de UI (solo nombrar herramientas externas al listar formatos de importación soportados).
 - **Seguridad en UI y editor**: mantener la CSP estricta de `src-tauri/tauri.conf.json`, validar esquemas de URL antes de abrir o exportar enlaces y no introducir `{@html}` ni `innerHTML`.
+
+## Versionado y releases
+
+Para mantener sincronizados `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` y `src/lib/stores/update.svelte.ts`:
+
+```bash
+npm run version:bump -- patch   # o una versión explícita, ej: 0.1.1
+```
+
+Pasos para publicar un release compatible con el auto-actualizador verificado con Ed25519:
+
+1. Limpiar los artefactos viejos de `src-tauri/target/release/bundle/` (incluyendo `nsis/` y `msi/`).
+2. Ejecutar `npx tauri build`.
+3. Generar y firmar los hashes con `npm run checksums -- --require-sig` (requiere la clave privada Ed25519 en `.keys/aonikeep-updater.key` o `AONIKEEP_UPDATER_PRIVATE_KEY`).
+4. Subir al release `vX.Y.Z` los cuatro archivos requeridos:
+   - `AoniKeep_X.Y.Z_x64-setup.exe`
+   - `AoniKeep_X.Y.Z_x64_es-ES.msi`
+   - `SHA256SUMS.txt`
+   - `SHA256SUMS.txt.sig`
