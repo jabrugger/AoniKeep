@@ -91,6 +91,8 @@ export class VaultStore {
 	hasRememberedKey = $state(false);
 	upgradeRequiredError = $state<string | null>(null);
 	error = $state<string | null>(null);
+	pendingSyncCount = $state(0);
+	lastDirtyAt = $state(0);
 
 	private db: VaultDb;
 	private keyring: VaultKeyringBackend;
@@ -104,6 +106,9 @@ export class VaultStore {
 	private pinLockedUntil = 0;
 	private autoLockTimer: ReturnType<typeof setTimeout> | null = null;
 	private lockListeners = new Set<() => void>();
+	private dirtyRefreshPromise: Promise<number> | null = null;
+	private dirtyRefreshQueued = false;
+	private dirtyRefreshBumpTimestamp = false;
 
 	visibleTree = $derived<FlatTreeItem[]>(
 		flattenVisibleTree(
@@ -176,6 +181,49 @@ export class VaultStore {
 	constructor(db?: VaultDb, keyring: VaultKeyringBackend = defaultDesktopVaultKeyring) {
 		this.db = db ?? new VaultDb();
 		this.keyring = keyring;
+		this.db.onDirtyStateChange(() => {
+			if (this.status === 'unlocked') {
+				void this.refreshPendingSyncCount(true);
+			}
+		});
+	}
+
+	async refreshPendingSyncCount(bumpTimestamp = false): Promise<number> {
+		if (bumpTimestamp) this.dirtyRefreshBumpTimestamp = true;
+		if (this.dirtyRefreshPromise) {
+			this.dirtyRefreshQueued = true;
+			return this.dirtyRefreshPromise;
+		}
+		const task = (async () => {
+			let lastCount = 0;
+			do {
+				this.dirtyRefreshQueued = false;
+				const shouldBump = this.dirtyRefreshBumpTimestamp;
+				this.dirtyRefreshBumpTimestamp = false;
+				try {
+					lastCount = await this.db.countDirtyItems();
+				} catch {
+					return this.pendingSyncCount;
+				}
+				if (this.status === 'unlocked') {
+					if (lastCount > 0 && (shouldBump || lastCount !== this.pendingSyncCount)) {
+						this.lastDirtyAt = Date.now();
+					} else if (lastCount === 0) {
+						this.lastDirtyAt = 0;
+					}
+					this.pendingSyncCount = lastCount;
+				}
+			} while (this.dirtyRefreshQueued);
+			return lastCount;
+		})();
+		this.dirtyRefreshPromise = task;
+		try {
+			return await task;
+		} finally {
+			if (this.dirtyRefreshPromise === task) {
+				this.dirtyRefreshPromise = null;
+			}
+		}
 	}
 
 	async init(): Promise<void> {
@@ -275,6 +323,7 @@ export class VaultStore {
 				'# Bienvenido a AoniKeep\n\nTu bóveda cifrada de extremo a extremo está lista.\n\n- Creá sub-notas anidadas sin límite desde el árbol lateral.\n- Marcá notas sensibles como **Protegidas** para bloquear su vista previa.\n- Todo se cifra localmente antes de guardarse.',
 		});
 		await this.selectNode(welcome.id);
+		await this.refreshPendingSyncCount();
 	}
 
 	async unlock(password: string, options?: { rememberOnDevice?: boolean }): Promise<void> {
@@ -493,6 +542,7 @@ export class VaultStore {
 			this.selectedNodeId = null;
 			this.selectedBody = null;
 		}
+		await this.refreshPendingSyncCount();
 	}
 
 	private trackWrite<T>(promise: Promise<T>): Promise<T> {
@@ -529,6 +579,8 @@ export class VaultStore {
 		this.bodyCache.clear();
 		this.lastSnapshotAt.clear();
 		this.unlockedProtectedIds = new Set();
+		this.pendingSyncCount = 0;
+		this.lastDirtyAt = 0;
 		this.status = this.vaultMeta ? 'locked' : 'uninitialized';
 		for (const listener of this.lockListeners) {
 			try {
@@ -1831,6 +1883,8 @@ export class VaultStore {
 				(result.summary.pulledCalendar ?? 0) > 0)
 		) {
 			await this.reloadFromDb();
+		} else if (result) {
+			await this.refreshPendingSyncCount();
 		}
 		return result;
 	}
@@ -1845,24 +1899,31 @@ export class VaultStore {
 		syncedFileEtags: Record<string, string>;
 	}> {
 		if (!this.key) throw new Error('Desbloqueá este contenedor antes de sincronizar.');
-		const result = await syncVault(this.db, this.key, adapter, prevSyncedRevs, {
-			prevSyncedEtags,
-			onNodePulled: (pulledId) => {
-				this.bodyCache.delete(pulledId);
-				if (this.selectedNodeId === pulledId) {
-					void this.loadSelectedBody(pulledId);
-				}
-			},
-		});
-		if (
-			result.summary.pulledNodes > 0 ||
-			result.summary.conflicts > 0 ||
-			result.summary.pulledBlobs > 0 ||
-			(result.summary.pulledCalendar ?? 0) > 0
-		) {
-			await this.reloadFromDb();
+		let result: SyncResult | null = null;
+		try {
+			result = await syncVault(this.db, this.key, adapter, prevSyncedRevs, {
+				prevSyncedEtags,
+				onNodePulled: (pulledId) => {
+					this.bodyCache.delete(pulledId);
+					if (this.selectedNodeId === pulledId) {
+						void this.loadSelectedBody(pulledId);
+					}
+				},
+			});
+			if (
+				result.summary.pulledNodes > 0 ||
+				result.summary.conflicts > 0 ||
+				result.summary.pulledBlobs > 0 ||
+				(result.summary.pulledCalendar ?? 0) > 0
+			) {
+				await this.reloadFromDb();
+			}
+			return result;
+		} finally {
+			if (this.status === 'unlocked') {
+				await this.refreshPendingSyncCount();
+			}
 		}
-		return result;
 	}
 
 	private async reloadFromDb(): Promise<void> {
@@ -1881,6 +1942,7 @@ export class VaultStore {
 			const stillActive = this.nodes.some((n) => n.id === this.selectedNodeId);
 			await this.selectNode(stillActive ? this.selectedNodeId : (this.visibleTree[0]?.node.id ?? null));
 		}
+		await this.refreshPendingSyncCount();
 	}
 }
 

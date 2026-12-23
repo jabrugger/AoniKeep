@@ -358,6 +358,14 @@
 				</div>
 			{/if}
 
+			{#if connected && vault.pendingSyncCount > 0}
+				<div class="warn-banner" role="status">
+					🟡 Hay {vault.pendingSyncCount === 1
+						? '1 cambio local pendiente'
+						: `${vault.pendingSyncCount} cambios locales pendientes`} de sincronizar.
+				</div>
+			{/if}
+
 			<div class="actions-row">
 				{#if !connected}
 					{#if cfg.provider === 'local-folder'}

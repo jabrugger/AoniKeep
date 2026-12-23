@@ -70,6 +70,7 @@ export class SyncManager {
 
 	private adapters = new Map<string, SyncAdapter>();
 	private restoredChecked = new Set<string>();
+	private restoreInFlight = new Map<string, Promise<boolean>>();
 	private options: SyncManagerTestOptions;
 
 	constructor(options: SyncManagerTestOptions = {}) {
@@ -264,6 +265,7 @@ export class SyncManager {
 			this.statusByContainer = { ...this.statusByContainer, [containerId]: 'idle' };
 		}
 		this.restoredChecked.delete(containerId);
+		this.restoreInFlight.delete(containerId);
 	}
 
 	suspendAllSessions(): void {
@@ -306,64 +308,82 @@ export class SyncManager {
 		}
 
 		if (this.connectedByContainer[containerId]) return true;
+		const inFlight = this.restoreInFlight.get(containerId);
+		if (inFlight) return inFlight;
 		if (this.restoredChecked.has(containerId)) return false;
-		this.restoredChecked.add(containerId);
 
-		if (cfg.provider === 'none') return false;
+		let task!: Promise<boolean>;
+		task = (async () => {
+			if (cfg.provider === 'none') return false;
 
-		if (cfg.provider === 'local-folder') {
-			const folderPath = (cfg.localFolderPath ?? '').trim();
-			if (!folderPath || !this.isDesktopMode()) return false;
-			if (vault.status !== 'unlocked') {
-				this.suspendSession(containerId);
-				return false;
+			if (cfg.provider === 'local-folder') {
+				const folderPath = (cfg.localFolderPath ?? '').trim();
+				if (!folderPath || !this.isDesktopMode()) return false;
+				if (vault.status !== 'unlocked') {
+					this.suspendSession(containerId);
+					return false;
+				}
+				const adapter = this.createLocalAdapter(folderPath, true);
+				this.adapters.set(containerId, adapter);
+				this.connectedByContainer = { ...this.connectedByContainer, [containerId]: true };
+				this.sessionExpiredByContainer = { ...this.sessionExpiredByContainer, [containerId]: false };
+				return true;
 			}
-			const adapter = this.createLocalAdapter(folderPath, true);
-			this.adapters.set(containerId, adapter);
-			this.connectedByContainer = { ...this.connectedByContainer, [containerId]: true };
-			this.sessionExpiredByContainer = { ...this.sessionExpiredByContainer, [containerId]: false };
-			return true;
-		}
 
-		if (cfg.provider === 'webdav') {
-			const url = (cfg.webdavUrl ?? '').trim();
-			const username = (cfg.webdavUsername ?? '').trim();
-			if (!url || !username || !this.isDesktopMode()) return false;
-			const hasCreds = await hasWebDavCredentials(containerId);
-			if (!hasCreds || vault.status !== 'unlocked') {
+			if (cfg.provider === 'webdav') {
+				const url = (cfg.webdavUrl ?? '').trim();
+				const username = (cfg.webdavUsername ?? '').trim();
+				if (!url || !username || !this.isDesktopMode()) return false;
+				const hasCreds = await hasWebDavCredentials(containerId);
+				if (this.restoreInFlight.get(containerId) !== task) return false;
+				if (!hasCreds || vault.status !== 'unlocked') {
+					if (vault.status !== 'unlocked') this.suspendSession(containerId);
+					return false;
+				}
+				const adapter = this.createWebDavAdapter(
+					containerId,
+					{
+						url,
+						basePath: (cfg.webdavBasePath ?? `AoniKeep - ${containerName}`).trim(),
+						username,
+						password: null,
+					},
+					true,
+				);
+				this.adapters.set(containerId, adapter);
+				this.connectedByContainer = { ...this.connectedByContainer, [containerId]: true };
+				this.sessionExpiredByContainer = { ...this.sessionExpiredByContainer, [containerId]: false };
+				return true;
+			}
+
+			// Default: Google Drive
+			const hasSession = await hasStoredGoogleDriveSession(containerId);
+			if (this.restoreInFlight.get(containerId) !== task) return false;
+			if (!hasSession || vault.status !== 'unlocked') {
 				if (vault.status !== 'unlocked') this.suspendSession(containerId);
 				return false;
 			}
-			const adapter = this.createWebDavAdapter(
-				containerId,
-				{
-					url,
-					basePath: (cfg.webdavBasePath ?? `AoniKeep - ${containerName}`).trim(),
-					username,
-					password: null,
-				},
-				true,
-			);
-			this.adapters.set(containerId, adapter);
+
+			const adapter = this.getOrCreateGoogleAdapter(containerId, containerName);
+			adapter.setFolderName(cfg.folderName);
+			adapter.setSpace(cfg.googleDriveSpace);
+			this.attachDesktopRefresher(adapter, containerId, containerName);
 			this.connectedByContainer = { ...this.connectedByContainer, [containerId]: true };
 			this.sessionExpiredByContainer = { ...this.sessionExpiredByContainer, [containerId]: false };
 			return true;
-		}
+		})();
 
-		// Default: Google Drive
-		const hasSession = await hasStoredGoogleDriveSession(containerId);
-		if (!hasSession || vault.status !== 'unlocked') {
-			if (vault.status !== 'unlocked') this.suspendSession(containerId);
-			return false;
+		this.restoreInFlight.set(containerId, task);
+		try {
+			return await task;
+		} finally {
+			if (this.restoreInFlight.get(containerId) === task) {
+				this.restoreInFlight.delete(containerId);
+				if (vault.status === 'unlocked') {
+					this.restoredChecked.add(containerId);
+				}
+			}
 		}
-
-		const adapter = this.getOrCreateGoogleAdapter(containerId, containerName);
-		adapter.setFolderName(cfg.folderName);
-		adapter.setSpace(cfg.googleDriveSpace);
-		this.attachDesktopRefresher(adapter, containerId, containerName);
-		this.connectedByContainer = { ...this.connectedByContainer, [containerId]: true };
-		this.sessionExpiredByContainer = { ...this.sessionExpiredByContainer, [containerId]: false };
-		return true;
 	}
 
 	async connectGoogleDrive(
@@ -550,6 +570,7 @@ export class SyncManager {
 		this.statusByContainer = { ...this.statusByContainer, [containerId]: 'idle' };
 		this.errorByContainer = { ...this.errorByContainer, [containerId]: null };
 		this.restoredChecked.delete(containerId);
+		this.restoreInFlight.delete(containerId);
 		await disconnectGoogleDriveOAuth(containerId, googleToken);
 		await clearWebDavCredentials(containerId);
 	}

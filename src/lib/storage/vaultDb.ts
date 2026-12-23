@@ -55,6 +55,55 @@ const VAULT_META_KEY = 'default';
 
 export class VaultDb {
 	private dbPromise: Promise<IDBPDatabase<AoniKeepSchema>>;
+	private dirtyListeners = new Set<() => void>();
+
+	onDirtyStateChange(listener: () => void): () => void {
+		this.dirtyListeners.add(listener);
+		return () => {
+			this.dirtyListeners.delete(listener);
+		};
+	}
+
+	private notifyDirtyChanged(): void {
+		for (const listener of this.dirtyListeners) {
+			try {
+				listener();
+			} catch {
+				// Ignore listener errors during dirty notifications
+			}
+		}
+	}
+
+	async countDirtyItems(): Promise<number> {
+		const db = await this.dbPromise;
+		const tx = db.transaction(
+			['node_meta', 'node_body', 'attachments', 'calendar_items'],
+			'readonly',
+		);
+		const [metas, bodies, atts, cals] = await Promise.all([
+			tx.objectStore('node_meta').getAll(),
+			tx.objectStore('node_body').getAll(),
+			tx.objectStore('attachments').getAll(),
+			tx.objectStore('calendar_items').getAll(),
+			tx.done,
+		]);
+		const dirtyNodeIds = new Set<string>();
+		for (const rec of metas) {
+			if (rec.dirty) dirtyNodeIds.add(rec.id);
+		}
+		for (const rec of bodies) {
+			if (rec.dirty) dirtyNodeIds.add(rec.id);
+		}
+		let dirtyAttachments = 0;
+		for (const rec of atts) {
+			if (rec.dirty) dirtyAttachments++;
+		}
+		let dirtyCalendar = 0;
+		for (const rec of cals) {
+			if (rec.dirty) dirtyCalendar++;
+		}
+		return dirtyNodeIds.size + dirtyAttachments + dirtyCalendar;
+	}
 
 	constructor(dbName = 'aonikeep-vault') {
 		this.dbPromise = openDB<AoniKeepSchema>(dbName, DB_VERSION, {
@@ -140,6 +189,7 @@ export class VaultDb {
 		};
 		const db = await this.dbPromise;
 		await db.put('node_meta', record);
+		this.notifyDirtyChanged();
 	}
 
 	async saveNodeMetaBatch(key: CryptoKey, metas: NodeMeta[], dirty = true): Promise<void> {
@@ -155,6 +205,7 @@ export class VaultDb {
 		const db = await this.dbPromise;
 		const tx = db.transaction('node_meta', 'readwrite');
 		await Promise.all([...records.map((rec) => tx.store.put(rec)), tx.done]);
+		this.notifyDirtyChanged();
 	}
 
 	async getNodeBody(key: CryptoKey, id: string): Promise<NodeBody | null> {
@@ -174,6 +225,7 @@ export class VaultDb {
 		};
 		const db = await this.dbPromise;
 		await db.put('node_body', record);
+		this.notifyDirtyChanged();
 	}
 
 	async saveAttachment(
@@ -197,6 +249,7 @@ export class VaultDb {
 		};
 		const db = await this.dbPromise;
 		await db.put('attachments', record);
+		this.notifyDirtyChanged();
 	}
 
 	async getAttachment(
@@ -231,11 +284,13 @@ export class VaultDb {
 			dirty: true,
 			deleted: true,
 		});
+		this.notifyDirtyChanged();
 	}
 
 	async deleteAttachment(id: string): Promise<void> {
 		const db = await this.dbPromise;
 		await db.delete('attachments', id);
+		this.notifyDirtyChanged();
 	}
 
 	/** Raw encrypted record accessors used by SyncEngine (zero plaintext touched during push/pull). */
@@ -257,11 +312,13 @@ export class VaultDb {
 	async putRawNodeMetaRecord(record: StoredNodeMetaRecord): Promise<void> {
 		const db = await this.dbPromise;
 		await db.put('node_meta', record);
+		this.notifyDirtyChanged();
 	}
 
 	async putRawNodeBodyRecord(record: StoredNodeBodyRecord): Promise<void> {
 		const db = await this.dbPromise;
 		await db.put('node_body', record);
+		this.notifyDirtyChanged();
 	}
 
 	async getAllRawAttachmentRecords(): Promise<StoredAttachmentRecord[]> {
@@ -277,6 +334,7 @@ export class VaultDb {
 	async putRawAttachmentRecord(record: StoredAttachmentRecord): Promise<void> {
 		const db = await this.dbPromise;
 		await db.put('attachments', record);
+		this.notifyDirtyChanged();
 	}
 
 	async saveNodeRevision(key: CryptoKey, revision: NodeRevision): Promise<void> {
@@ -349,6 +407,7 @@ export class VaultDb {
 			);
 		}
 		await Promise.all([...ops, tx.done]);
+		this.notifyDirtyChanged();
 	}
 
 	async getAllCalendarItems(key: CryptoKey): Promise<CalendarItem[]> {
@@ -380,6 +439,7 @@ export class VaultDb {
 		};
 		const db = await this.dbPromise;
 		await db.put('calendar_items', record);
+		this.notifyDirtyChanged();
 	}
 
 	async getAllRawCalendarRecords(): Promise<StoredCalendarItemRecord[]> {
@@ -390,6 +450,7 @@ export class VaultDb {
 	async putRawCalendarRecord(record: StoredCalendarItemRecord): Promise<void> {
 		const db = await this.dbPromise;
 		await db.put('calendar_items', record);
+		this.notifyDirtyChanged();
 	}
 
 	async markCalendarClean(id: string): Promise<void> {
@@ -397,6 +458,7 @@ export class VaultDb {
 		const rec = await db.get('calendar_items', id);
 		if (rec && rec.dirty) {
 			await db.put('calendar_items', { ...rec, dirty: false });
+			this.notifyDirtyChanged();
 		}
 	}
 
@@ -512,6 +574,7 @@ export class VaultDb {
 			...nextCal.map((r) => tx.objectStore('calendar_items').put(r)),
 		];
 		await Promise.all([...ops, tx.done]);
+		this.notifyDirtyChanged();
 
 		return {
 			nodeCount: nextMetas.length,
@@ -570,5 +633,6 @@ export class VaultDb {
 			tx.objectStore('sync_staging').clear(),
 			tx.done,
 		]);
+		this.notifyDirtyChanged();
 	}
 }

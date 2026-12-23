@@ -8,6 +8,7 @@
 		containerId?: string;
 		containerName?: string;
 		containerIcon?: string;
+		hasUnsavedDraft?: boolean;
 		onselect?: () => void;
 		onforcesync?: () => Promise<void> | void;
 		onopensync?: () => void;
@@ -19,6 +20,7 @@
 		containerId = '',
 		containerName = 'AoniKeep',
 		containerIcon = '🌲',
+		hasUnsavedDraft = false,
 		onselect,
 		onforcesync,
 		onopensync,
@@ -33,6 +35,9 @@
 	);
 	const providerLabel = $derived(getSyncProviderLabel(syncProvider));
 	const needsNetwork = $derived(syncProvider !== 'local-folder' && syncProvider !== 'none');
+	const pendingChanges = $derived(
+		vault.pendingSyncCount > 0 ? vault.pendingSyncCount : hasUnsavedDraft ? 1 : 0,
+	);
 	const syncSummary = $derived(containerId ? (syncManager.summaryByContainer[containerId] ?? null) : null);
 	const syncError = $derived(containerId ? (syncManager.errorByContainer[containerId] ?? null) : null);
 	const lastSyncAt = $derived(
@@ -401,6 +406,9 @@
 					{:else if syncExpired && !syncConnected}
 						<span class="dot warn"></span>
 						<strong>Sesión vencida</strong>
+					{:else if syncConnected && pendingChanges > 0}
+						<span class="dot warn"></span>
+						<strong>Cambios sin sincronizar</strong>
 					{:else if syncConnected}
 						<span class="dot ok"></span>
 						<strong>Sincronizado</strong>
@@ -412,6 +420,10 @@
 				<span class="sync-subline">
 					{#if syncError}
 						{syncError}
+					{:else if syncConnected && pendingChanges > 0}
+						{pendingChanges === 1
+							? '1 cambio pendiente'
+							: `${pendingChanges} cambios pendientes`}{lastSyncAt ? ` · Última: ${formatSyncTime(lastSyncAt)}` : ''}
 					{:else if syncSummary}
 						{syncProvider !== 'none' ? `${providerLabel} · ` : ''}{formatSyncTime(lastSyncAt)} · ↑{syncSummary.pushedNodes + (syncSummary.pushedCalendar ?? 0)} ↓{syncSummary.pulledNodes + (syncSummary.pulledCalendar ?? 0)}
 					{:else if lastSyncAt}

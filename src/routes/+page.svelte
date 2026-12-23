@@ -59,6 +59,7 @@
 	let titleTimer: ReturnType<typeof setTimeout> | null = null;
 	let pendingSave: { store: VaultStore; id: string; content: string } | null = null;
 	let pendingTitle: { store: VaultStore; id: string; title: string } | null = null;
+	let hasUnsavedDraft = $state(false);
 	let draftTitle = $state('');
 	let lastTitleKey = '';
 	let tocOpen = $state(false);
@@ -87,6 +88,15 @@
 	);
 	const activeSyncNeedsNetwork = $derived(
 		activeSyncProvider !== 'local-folder' && activeSyncProvider !== 'none',
+	);
+	const activePendingChanges = $derived(
+		activeVault
+			? activeVault.pendingSyncCount > 0
+				? activeVault.pendingSyncCount
+				: hasUnsavedDraft
+					? 1
+					: 0
+			: 0,
 	);
 	const tocHeadings = $derived<TocHeading[]>(
 		activeVault &&
@@ -140,9 +150,8 @@
 		const container = activeContainer;
 		const vault = activeVault;
 		const status = vault?.status;
-		const calendarItems = status === 'unlocked' ? vault?.calendarItems : null;
 		untrack(() => {
-			if (container && vault && status === 'unlocked' && calendarItems) {
+			if (container && vault && status === 'unlocked') {
 				if (!autoSyncedOnUnlock.has(container.id)) {
 					autoSyncedOnUnlock.add(container.id);
 					void (async () => {
@@ -161,7 +170,6 @@
 				} else {
 					void syncManager.restoreSession(container.id, container.name, vault);
 				}
-				reminderManager.syncContainerSchedule(container.id, calendarItems);
 				if ('__TAURI_INTERNALS__' in window) {
 					void autoBackupManager.runIfDue(container.id, container.name, vault);
 				}
@@ -171,6 +179,47 @@
 				syncModalOpen = false;
 			}
 		});
+	});
+
+	$effect(() => {
+		const containerId = activeContainer?.id;
+		const status = activeVault?.status;
+		const calendarItems = status === 'unlocked' ? activeVault?.calendarItems : null;
+		untrack(() => {
+			if (containerId && status === 'unlocked' && calendarItems) {
+				reminderManager.syncContainerSchedule(containerId, calendarItems);
+			}
+		});
+	});
+
+	$effect(() => {
+		const containerId = activeContainer?.id;
+		const containerName = activeContainer?.name;
+		const vault = activeVault;
+		const status = vault?.status;
+		const pendingCount = vault?.pendingSyncCount ?? 0;
+		const dirtyAt = vault?.lastDirtyAt ?? 0;
+		const connected = activeSyncConnected;
+		const online = syncManager.online;
+		void dirtyAt;
+		if (!containerId || !containerName || !vault || status !== 'unlocked' || !connected || pendingCount <= 0) {
+			return;
+		}
+		const cfg = syncManager.getConfig(containerId, containerName);
+		if (!cfg.autoSync) return;
+		if (!online && syncManager.requiresNetwork(containerId, containerName)) return;
+
+		const timer = setTimeout(() => {
+			void (async () => {
+				if (vault.status !== 'unlocked' || !syncManager.isConnected(containerId)) return;
+				if (syncManager.getStatus(containerId) === 'syncing') return;
+				await flushPendingSave();
+				if (vault.status !== 'unlocked' || !syncManager.isConnected(containerId)) return;
+				if (vault.pendingSyncCount <= 0) return;
+				await syncManager.syncNow(containerId, containerName, vault).catch(() => {});
+			})();
+		}, 10_000);
+		return () => clearTimeout(timer);
 	});
 
 	async function flushPendingSave(): Promise<void> {
@@ -192,8 +241,10 @@
 			pendingSave = null;
 			await store.saveNodeContent(id, content);
 			await store.waitForPendingWrites();
+			hasUnsavedDraft = Boolean(pendingSave || pendingTitle);
 			return;
 		}
+		hasUnsavedDraft = Boolean(pendingSave || pendingTitle);
 		if (activeVault) {
 			await activeVault.waitForPendingWrites();
 		}
@@ -379,12 +430,21 @@
 		if (pendingTitle && (pendingTitle.store !== store || pendingTitle.id !== id)) {
 			void flushPendingSave();
 		}
+		if (
+			!pendingTitle &&
+			store.selectedNode?.id === id &&
+			store.selectedNode.title === value
+		) {
+			return;
+		}
 		pendingTitle = { store, id, title: value };
+		hasUnsavedDraft = true;
 		if (titleTimer) clearTimeout(titleTimer);
 		titleTimer = setTimeout(() => {
 			if (pendingTitle) {
 				const { store: s, id: nid, title: t } = pendingTitle;
 				pendingTitle = null;
+				hasUnsavedDraft = Boolean(pendingSave || pendingTitle);
 				void s.updateNodeMeta(nid, { title: t });
 			}
 		}, 200);
@@ -397,7 +457,15 @@
 		if (pendingSave && (pendingSave.store !== store || pendingSave.id !== id)) {
 			void flushPendingSave();
 		}
+		if (
+			!pendingSave &&
+			store.selectedBody?.id === id &&
+			store.selectedBody.content === content
+		) {
+			return;
+		}
 		pendingSave = { store, id, content };
+		hasUnsavedDraft = true;
 		if (saveTimer) clearTimeout(saveTimer);
 		saveTimer = setTimeout(() => {
 			void flushPendingSave();
@@ -598,6 +666,7 @@
 							containerId={activeContainer?.id ?? ''}
 							containerName={activeContainer?.name ?? 'AoniKeep'}
 							containerIcon={activeContainer?.icon ?? '🌲'}
+							{hasUnsavedDraft}
 							onselect={() => {
 								flushPendingSave();
 								activeView = 'notes';
@@ -712,7 +781,9 @@
 								type="button"
 								class="top-btn"
 								title={activeSyncConnected
-									? `Sincronización (${getSyncProviderLabel(activeSyncProvider)})`
+									? activePendingChanges > 0
+										? `Sincronización (${getSyncProviderLabel(activeSyncProvider)}) — ${activePendingChanges === 1 ? '1 cambio pendiente' : `${activePendingChanges} cambios pendientes`}`
+										: `Sincronización (${getSyncProviderLabel(activeSyncProvider)})`
 									: 'Sincronización (Drive, WebDAV o carpeta local)'}
 								onclick={() => {
 									flushPendingSave();
@@ -722,6 +793,8 @@
 									🔄 Sync…
 								{:else if activeSyncConnected && activeSyncNeedsNetwork && !syncManager.online}
 									☁️ Offline
+								{:else if activeSyncConnected && activePendingChanges > 0}
+									🟡 Sync ({activePendingChanges})
 								{:else if activeSyncConnected}
 									{activeSyncProvider === 'local-folder'
 										? '📁'
