@@ -5,7 +5,10 @@ import {
 	CURRENT_VAULT_FORMAT_VERSION,
 	decryptJson,
 	encryptJson,
+	RemoteChangedDuringRotationError,
+	RemoteIntegrityError,
 	VaultKeyRotatedRemotelyError,
+	VaultVersionMismatchError,
 } from '../crypto/vaultCrypto.js';
 import type { VaultDb } from '../storage/vaultDb.js';
 import type {
@@ -57,6 +60,46 @@ function parseIdFromPath(path: string, prefix: string, suffix: string): string |
  * match the authenticated AES-256-GCM encrypted `NodeMeta` inside `metaEnvelope`.
  * Prevents a compromised Drive folder from forging permanent purges, rollbacks or node swaps.
  */
+function isFatalSyncError(err: unknown): boolean {
+	return (
+		err instanceof RemoteIntegrityError ||
+		err instanceof VaultVersionMismatchError ||
+		err instanceof VaultKeyRotatedRemotelyError ||
+		err instanceof RemoteChangedDuringRotationError
+	);
+}
+
+function isSyncableRemotePath(path: string): boolean {
+	return (
+		path === VAULT_META_PATH ||
+		(path.startsWith(NODE_PREFIX) && path.endsWith(NODE_SUFFIX)) ||
+		(path.startsWith(BLOB_PREFIX) && path.endsWith(BLOB_SUFFIX)) ||
+		(path.startsWith(CALENDAR_PREFIX) && path.endsWith(CALENDAR_SUFFIX))
+	);
+}
+
+export function buildRemoteFilesFingerprintMap(files: RemoteFileMeta[]): Record<string, string> {
+	const map: Record<string, string> = {};
+	for (const file of files) {
+		if (!isSyncableRemotePath(file.path)) continue;
+		map[file.path] = file.etag ?? `${file.updatedAt}:${file.size ?? ''}`;
+	}
+	return map;
+}
+
+export function remoteFingerprintMapsEqual(
+	a: Record<string, string>,
+	b: Record<string, string>,
+): boolean {
+	const aKeys = Object.keys(a);
+	const bKeys = Object.keys(b);
+	if (aKeys.length !== bKeys.length) return false;
+	for (const key of aKeys) {
+		if (a[key] !== b[key]) return false;
+	}
+	return true;
+}
+
 async function parseAndVerifyRemoteBundle(
 	key: CryptoKey,
 	expectedNodeId: string,
@@ -65,16 +108,16 @@ async function parseAndVerifyRemoteBundle(
 	const bundle = JSON.parse(rawJson) as RemoteNodeBundle;
 	const meta = await decryptJson<NodeMeta>(key, bundle.metaEnvelope);
 	if (meta.id !== expectedNodeId || bundle.id !== expectedNodeId) {
-		throw new Error(`Integridad remota comprometida: id manipulado en nodo ${expectedNodeId}.`);
+		throw new RemoteIntegrityError(`Integridad remota comprometida: id manipulado en nodo ${expectedNodeId}.`);
 	}
 	if (meta.rev !== bundle.rev) {
-		throw new Error(`Integridad remota comprometida: rev manipulado en nodo ${expectedNodeId}.`);
+		throw new RemoteIntegrityError(`Integridad remota comprometida: rev manipulado en nodo ${expectedNodeId}.`);
 	}
 	if (Boolean(meta.purged) !== Boolean(bundle.purged)) {
-		throw new Error(`Integridad remota comprometida: bandera purged manipulada en nodo ${expectedNodeId}.`);
+		throw new RemoteIntegrityError(`Integridad remota comprometida: bandera purged manipulada en nodo ${expectedNodeId}.`);
 	}
 	if (Boolean(meta.deletedAt !== null || meta.purged) !== Boolean(bundle.deleted)) {
-		throw new Error(`Integridad remota comprometida: bandera deleted manipulada en nodo ${expectedNodeId}.`);
+		throw new RemoteIntegrityError(`Integridad remota comprometida: bandera deleted manipulada en nodo ${expectedNodeId}.`);
 	}
 	return bundle;
 }
@@ -122,6 +165,7 @@ async function ensureConflictsRoot(db: VaultDb, key: CryptoKey): Promise<NodeMet
 
 export interface SyncVaultOptions {
 	prevSyncedEtags?: Record<string, string>;
+	rotationBaseline?: Record<string, string>;
 	onNodePulled?: (nodeId: string) => void;
 }
 
@@ -280,10 +324,50 @@ export async function syncVault(
 			throw new VaultKeyRotatedRemotelyError(remoteKeyGen, localKeyGen);
 		}
 
-		// Case B: Local key was rotated -> full re-push of all re-encrypted envelopes BEFORE updating vault.meta.json.
+		// Case B: Local key was rotated -> verify remote did NOT change before re-pushing anything!
 		if (localKeyGen > remoteKeyGen) {
+			const [currentRemoteFiles, localMetaRecords, localBlobs, localCalRecords] = await Promise.all([
+				adapter.listFiles(),
+				db.getAllRawNodeMetaRecords(),
+				db.getAllRawAttachmentRecords(),
+				db.getAllRawCalendarRecords(),
+			]);
+			const localNodeIds = new Set(localMetaRecords.map((r) => r.id));
+			const localBlobIds = new Set(localBlobs.map((r) => r.id));
+			const localCalIds = new Set(localCalRecords.map((r) => r.id));
+			const currentFingerprints = buildRemoteFilesFingerprintMap(currentRemoteFiles);
+			const baseline = options?.rotationBaseline;
+
+			if (baseline) {
+				if (!remoteFingerprintMapsEqual(baseline, currentFingerprints)) {
+					throw new RemoteChangedDuringRotationError();
+				}
+			} else {
+				for (const rf of currentRemoteFiles) {
+					const nid = parseIdFromPath(rf.path, NODE_PREFIX, NODE_SUFFIX);
+					if (nid && !localNodeIds.has(nid)) {
+						throw new RemoteChangedDuringRotationError();
+					}
+					const bid = parseIdFromPath(rf.path, BLOB_PREFIX, BLOB_SUFFIX);
+					if (bid && !localBlobIds.has(bid)) {
+						throw new RemoteChangedDuringRotationError();
+					}
+					const cid = parseIdFromPath(rf.path, CALENDAR_PREFIX, CALENDAR_SUFFIX);
+					if (cid && !localCalIds.has(cid)) {
+						throw new RemoteChangedDuringRotationError();
+					}
+					if (
+						(nid || bid || cid) &&
+						rf.etag &&
+						syncedFileEtags[rf.path] &&
+						rf.etag !== syncedFileEtags[rf.path]
+					) {
+						throw new RemoteChangedDuringRotationError();
+					}
+				}
+			}
+
 			const rotatedEtags: Record<string, string> = {};
-			const localMetaRecords = await db.getAllRawNodeMetaRecords();
 			for (const metaRec of localMetaRecords) {
 				const bodyRec = metaRec.purged ? undefined : await db.getRawNodeBodyRecord(metaRec.id);
 				const metaObj = await decryptJson<NodeMeta>(key, metaRec.envelope);
@@ -318,8 +402,8 @@ export async function syncVault(
 				summary.pushedNodes++;
 			}
 
-			const localBlobs = await db.getAllRawAttachmentRecords();
-			for (const localRec of localBlobs) {
+			const localBlobsForPush = localBlobs;
+			for (const localRec of localBlobsForPush) {
 				const bundle: RemoteAttachmentBundle = localRec.deleted
 					? {
 							version: 1,
@@ -348,9 +432,9 @@ export async function syncVault(
 				summary.pushedBlobs++;
 			}
 
-			const localCalRecords = await db.getAllRawCalendarRecords();
+			const localCalRecordsForPush = localCalRecords;
 			let pushedCalendar = 0;
-			for (const localRec of localCalRecords) {
+			for (const localRec of localCalRecordsForPush) {
 				const localItem = await decryptJson<CalendarItem>(key, localRec.envelope);
 				const bundle: RemoteCalendarBundle = {
 					version: 1,
@@ -565,6 +649,12 @@ export async function syncVault(
 		);
 	};
 
+	const recordSkippedUnreadable = (path: string, err: unknown) => {
+		console.warn(`[AoniKeep] Archivo remoto ilegible omitido (${path}):`, err);
+		summary.skippedUnreadable = (summary.skippedUnreadable ?? 0) + 1;
+		summary.skippedFiles = [...(summary.skippedFiles ?? []), path];
+	};
+
 	// 4. Reconcile every node
 	for (const id of allNodeIds) {
 		const localMetaRec = localMetaMap.get(id);
@@ -575,6 +665,7 @@ export async function syncVault(
 		const hasRemote = Boolean(remoteFile);
 		const path = nodePath(id);
 
+		try {
 		if (hasLocal && !hasRemote) {
 			// Guard against Drive files.list eventual consistency: verify remote does not already exist!
 			const outcome = await pushLocalNode(id, undefined, null);
@@ -780,6 +871,10 @@ export async function syncVault(
 				}
 			}
 		}
+		} catch (err) {
+			if (isFatalSyncError(err)) throw err;
+			recordSkippedUnreadable(path, err);
+		}
 	}
 
 	// 5. Reconcile encrypted attachment blobs with ETag delta skip + remote tombstones
@@ -844,14 +939,21 @@ export async function syncVault(
 
 			const raw = await adapter.getText(path);
 			if (!raw) continue;
-			const bundle = JSON.parse(raw) as RemoteAttachmentBundle;
-			const verifiedAttMeta = await decryptJson<AttachmentMeta>(key, bundle.metaEnvelope);
-			if (
-				bundle.id !== blobId ||
-				verifiedAttMeta.id !== blobId ||
-				verifiedAttMeta.nodeId !== bundle.nodeId
-			) {
-				throw new Error(`Integridad remota comprometida en adjunto ${blobId}.`);
+			let bundle: RemoteAttachmentBundle;
+			try {
+				bundle = JSON.parse(raw) as RemoteAttachmentBundle;
+				const verifiedAttMeta = await decryptJson<AttachmentMeta>(key, bundle.metaEnvelope);
+				if (
+					bundle.id !== blobId ||
+					verifiedAttMeta.id !== blobId ||
+					verifiedAttMeta.nodeId !== bundle.nodeId
+				) {
+					throw new RemoteIntegrityError(`Integridad remota comprometida en adjunto ${blobId}.`);
+				}
+			} catch (err) {
+				if (isFatalSyncError(err)) throw err;
+				recordSkippedUnreadable(path, err);
+				continue;
 			}
 
 			if (bundle.deleted) {
@@ -952,10 +1054,18 @@ export async function syncVault(
 			}
 			const raw = await adapter.getText(path);
 			if (!raw) continue;
-			const remoteBundle = JSON.parse(raw) as RemoteCalendarBundle;
-			const remoteItem = await decryptJson<CalendarItem>(key, remoteBundle.envelope);
-			if (remoteItem.id !== id || remoteItem.rev !== remoteBundle.rev) {
-				throw new Error(`Integridad remota comprometida en evento de calendario ${id}.`);
+			let remoteBundle: RemoteCalendarBundle;
+			let remoteItem: CalendarItem;
+			try {
+				remoteBundle = JSON.parse(raw) as RemoteCalendarBundle;
+				remoteItem = await decryptJson<CalendarItem>(key, remoteBundle.envelope);
+				if (remoteItem.id !== id || remoteItem.rev !== remoteBundle.rev) {
+					throw new RemoteIntegrityError(`Integridad remota comprometida en evento de calendario ${id}.`);
+				}
+			} catch (err) {
+				if (isFatalSyncError(err)) throw err;
+				recordSkippedUnreadable(path, err);
+				continue;
 			}
 
 			if (!localRec) {

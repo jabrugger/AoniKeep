@@ -60,6 +60,25 @@
 	let rotSuccess = $state<string | null>(null);
 	let rotError = $state<string | null>(null);
 
+	const rotSyncProvider = $derived(
+		containerId ? syncManager.getProvider(containerId, containerName) : 'none',
+	);
+	const rotProviderLabel = $derived(getSyncProviderLabel(rotSyncProvider));
+	const rotRequiresSyncOnline = $derived(
+		rotSyncProvider !== 'none' && rotSyncProvider !== 'local-folder',
+	);
+	const rotBlockedReason = $derived(
+		rotSyncProvider === 'none'
+			? null
+			: rotRequiresSyncOnline && !syncManager.online
+				? `Sin conexión: conectate antes de cambiar la clave maestra para no sobrescribir cambios en ${rotProviderLabel}.`
+				: !syncManager.isConnected(containerId)
+					? `Conectá ${rotProviderLabel} antes de cambiar la clave maestra para sincronizar primero los cambios remotos.`
+					: syncManager.getStatus(containerId) === 'syncing'
+						? 'Esperá a que termine la sincronización en curso.'
+						: null,
+	);
+
 	$effect(() => {
 		if (vault.status !== 'unlocked') {
 			onclose();
@@ -229,22 +248,22 @@
 
 		rotBusy = true;
 		try {
-			const res = await vault.changeMasterPassword(rotCurrent, rotNew);
+			const res = await syncManager.rotateMasterPasswordWithSync(
+				containerId,
+				containerName,
+				vault,
+				rotCurrent,
+				rotNew,
+			);
 			rotCurrent = '';
 			rotNew = '';
 			rotConfirm = '';
 			rotShowNew = false;
 
-			if (containerId && syncManager.isConnected(containerId)) {
-				const providerLabel = getSyncProviderLabel(syncManager.getProvider(containerId, containerName));
-				try {
-					await syncManager.syncNow(containerId, containerName, vault);
-					rotSuccess = `Clave maestra rotada (llave v${res.keyGeneration}: ${res.nodeCount} nodos, ${res.attachmentCount} adjuntos, ${res.calendarCount} eventos) y sincronizada con ${providerLabel}. Recordá volver a configurar tu PIN/huella.`;
-				} catch {
-					rotSuccess = `Clave maestra rotada localmente (llave v${res.keyGeneration}), pero falló la sincronización inmediata con ${providerLabel}. Sincronizá nuevamente cuando puedas y volvé a configurar tu PIN/huella.`;
-				}
+			if (res.synced) {
+				rotSuccess = `Clave maestra rotada (llave v${res.keyGeneration}: ${res.nodeCount} nodos, ${res.attachmentCount} adjuntos, ${res.calendarCount} eventos) y sincronizada con ${rotProviderLabel}. Recordá volver a configurar tu PIN/huella.`;
 			} else {
-				rotSuccess = `Clave maestra rotada (llave v${res.keyGeneration}: ${res.nodeCount} nodos, ${res.attachmentCount} adjuntos, ${res.calendarCount} eventos). Si usás sincronización, sincronizá para subir los sobres re-cifrados. Recordá volver a configurar tu PIN/huella.`;
+				rotSuccess = `Clave maestra rotada localmente (llave v${res.keyGeneration}: ${res.nodeCount} nodos, ${res.attachmentCount} adjuntos, ${res.calendarCount} eventos). Recordá volver a configurar tu PIN/huella.`;
 			}
 		} catch (err) {
 			rotError = err instanceof Error ? err.message : 'No se pudo cambiar la clave maestra.';
@@ -555,6 +574,9 @@
 								disabled={rotBusy} />
 						</label>
 
+						{#if rotBlockedReason}
+							<div class="msg err" role="alert">{rotBlockedReason}</div>
+						{/if}
 						{#if rotError}
 							<div class="msg err" role="alert">{rotError}</div>
 						{/if}
@@ -563,8 +585,8 @@
 						{/if}
 
 						<div class="btn-row">
-							<button type="submit" class="primary-btn" disabled={rotBusy}>
-								{rotBusy ? 'Re-cifrando contenedor…' : 'Rotar llave y guardar'}
+							<button type="submit" class="primary-btn" disabled={rotBusy || Boolean(rotBlockedReason)}>
+								{rotBusy ? 'Sincronizando y re-cifrando…' : 'Rotar llave y guardar'}
 							</button>
 							<button
 								type="button"

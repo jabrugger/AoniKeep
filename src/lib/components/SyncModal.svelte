@@ -416,6 +416,11 @@
 						{#if summary.conflicts > 0}
 							<span class="warn">⚠️ {summary.conflicts} conflicto(s) en rama Conflictos</span>
 						{/if}
+						{#if (summary.skippedUnreadable ?? 0) > 0}
+							<span class="warn">
+								⚠️ {summary.skippedUnreadable} archivo(s) remoto(s) no se pudieron descifrar y fueron omitidos
+							</span>
+						{/if}
 					</div>
 				</div>
 			{:else if cfg.lastSyncAt}

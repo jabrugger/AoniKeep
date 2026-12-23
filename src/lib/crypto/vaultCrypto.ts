@@ -52,6 +52,22 @@ export class VaultKeyRotatedRemotelyError extends Error {
 	}
 }
 
+export class RemoteChangedDuringRotationError extends Error {
+	constructor(
+		message = 'El remoto cambió mientras rotabas la clave maestra. Se abortó la publicación para no sobrescribir datos; sincronizá primero y volvé a intentarlo.',
+	) {
+		super(message);
+		this.name = 'RemoteChangedDuringRotationError';
+	}
+}
+
+export class RemoteIntegrityError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = 'RemoteIntegrityError';
+	}
+}
+
 export function assertVaultFormatCompatible(meta: Pick<VaultMeta, 'version' | 'formatVersion'>): void {
 	if (typeof meta.version === 'number' && meta.version > SUPPORTED_VAULT_VERSION) {
 		throw new VaultVersionMismatchError(meta.version, SUPPORTED_VAULT_VERSION);

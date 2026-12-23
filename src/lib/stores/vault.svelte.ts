@@ -463,7 +463,7 @@ export class VaultStore {
 	async changeMasterPassword(
 		currentPassword: string,
 		newPassword: string,
-		options?: { iterations?: number },
+		options?: { iterations?: number; beforeCommit?: () => Promise<void> },
 	): Promise<{
 		keyGeneration: number;
 		nodeCount: number;
@@ -490,6 +490,9 @@ export class VaultStore {
 			newPassword,
 			options,
 		);
+		if (options?.beforeCommit) {
+			await options.beforeCommit();
+		}
 		const counts = await this.db.reencryptAllRecords(this.key, newKey, nextMeta);
 
 		this.key = newKey;
@@ -1893,6 +1896,7 @@ export class VaultStore {
 		adapter: SyncAdapter,
 		prevSyncedRevs: Record<string, number>,
 		prevSyncedEtags?: Record<string, string>,
+		options?: { rotationBaseline?: Record<string, string> },
 	): Promise<{
 		summary: SyncSummary;
 		syncedNodeRevs: Record<string, number>;
@@ -1903,6 +1907,7 @@ export class VaultStore {
 		try {
 			result = await syncVault(this.db, this.key, adapter, prevSyncedRevs, {
 				prevSyncedEtags,
+				rotationBaseline: options?.rotationBaseline,
 				onNodePulled: (pulledId) => {
 					this.bodyCache.delete(pulledId);
 					if (this.selectedNodeId === pulledId) {

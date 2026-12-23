@@ -1,4 +1,7 @@
-import { assertVaultFormatCompatible } from '../crypto/vaultCrypto.js';
+import {
+	assertVaultFormatCompatible,
+	RemoteChangedDuringRotationError,
+} from '../crypto/vaultCrypto.js';
 import {
 	connectGoogleDriveOAuth,
 	disconnectGoogleDriveOAuth,
@@ -22,6 +25,8 @@ import type {
 } from '../sync/types.js';
 import {
 	blindSyncLockedVault,
+	buildRemoteFilesFingerprintMap,
+	remoteFingerprintMapsEqual,
 	type BlindSyncResult,
 } from '../sync/syncEngine.js';
 import type { VaultDb } from '../storage/vaultDb.js';
@@ -71,6 +76,7 @@ export class SyncManager {
 	private adapters = new Map<string, SyncAdapter>();
 	private restoredChecked = new Set<string>();
 	private restoreInFlight = new Map<string, Promise<boolean>>();
+	private rotationInFlight = new Set<string>();
 	private options: SyncManagerTestOptions;
 
 	constructor(options: SyncManagerTestOptions = {}) {
@@ -780,6 +786,18 @@ export class SyncManager {
 		containerName: string,
 		vault: VaultStore,
 	): Promise<SyncSummary | null> {
+		if (this.rotationInFlight.has(containerId)) {
+			throw new Error('Hay un cambio de clave maestra en curso. Esperá a que termine antes de sincronizar.');
+		}
+		return this.syncNowInternal(containerId, containerName, vault);
+	}
+
+	private async syncNowInternal(
+		containerId: string,
+		containerName: string,
+		vault: VaultStore,
+		options?: { rotationBaseline?: Record<string, string> },
+	): Promise<SyncSummary | null> {
 		this.assertContainerUnlocked(containerId, vault);
 		const cfg = this.getConfig(containerId, containerName);
 		if (this.providerByContainer[containerId] !== cfg.provider) {
@@ -817,7 +835,9 @@ export class SyncManager {
 				});
 			}
 
-			const result = await vault.syncWithAdapter(adapter, cfg.syncedNodeRevs, cfg.syncedFileEtags);
+			const result = await vault.syncWithAdapter(adapter, cfg.syncedNodeRevs, cfg.syncedFileEtags, {
+				rotationBaseline: options?.rotationBaseline,
+			});
 
 			this.updateConfig(containerId, containerName, {
 				lastSyncAt: result.summary.timestamp,
@@ -846,6 +866,85 @@ export class SyncManager {
 				}
 			}
 			throw err;
+		}
+	}
+
+	async rotateMasterPasswordWithSync(
+		containerId: string,
+		containerName: string,
+		vault: VaultStore,
+		currentPassword: string,
+		newPassword: string,
+		options?: { iterations?: number },
+	): Promise<{
+		keyGeneration: number;
+		nodeCount: number;
+		attachmentCount: number;
+		revisionCount: number;
+		calendarCount: number;
+		synced: boolean;
+	}> {
+		if (!containerId) {
+			const res = await vault.changeMasterPassword(currentPassword, newPassword, options);
+			return { ...res, synced: false };
+		}
+		if (this.rotationInFlight.has(containerId)) {
+			throw new Error('Ya hay un cambio de clave maestra en curso para este contenedor.');
+		}
+		if (this.statusByContainer[containerId] === 'syncing') {
+			throw new Error('Esperá a que termine la sincronización en curso antes de cambiar la clave maestra.');
+		}
+
+		const cfg = this.getConfig(containerId, containerName);
+		if (cfg.provider === 'none') {
+			const res = await vault.changeMasterPassword(currentPassword, newPassword, options);
+			return { ...res, synced: false };
+		}
+
+		this.assertContainerUnlocked(containerId, vault);
+		const label = getSyncProviderLabel(cfg.provider);
+		if (this.requiresNetwork(containerId, containerName) && !this.online) {
+			throw new Error(
+				`Sin conexión: conectate antes de cambiar la clave maestra para no sobrescribir cambios en ${label}.`,
+			);
+		}
+		if (!this.isConnected(containerId)) {
+			await this.restoreSession(containerId, containerName, vault);
+		}
+		const adapter = this.adapters.get(containerId);
+		if (!adapter || !adapter.isConnected()) {
+			throw new Error(
+				`Conectá ${label} antes de cambiar la clave maestra para sincronizar primero los cambios remotos.`,
+			);
+		}
+
+		this.rotationInFlight.add(containerId);
+		try {
+			// 1. Mandatory pre-rotation sync so we have ALL remote edits/notes before re-encrypting.
+			await this.syncNowInternal(containerId, containerName, vault);
+
+			// 2. Snapshot remote file fingerprints right after the clean pre-rotation sync.
+			const baseline = buildRemoteFilesFingerprintMap(await adapter.listFiles());
+
+			// 3. Derive/re-encrypt locally; abort BEFORE committing if remote changed in the meantime.
+			const res = await vault.changeMasterPassword(currentPassword, newPassword, {
+				...options,
+				beforeCommit: async () => {
+					const latest = buildRemoteFilesFingerprintMap(await adapter.listFiles());
+					if (!remoteFingerprintMapsEqual(baseline, latest)) {
+						throw new RemoteChangedDuringRotationError();
+					}
+				},
+			});
+
+			// 4. Re-publish all rotated envelopes with strict baseline verification.
+			await this.syncNowInternal(containerId, containerName, vault, {
+				rotationBaseline: baseline,
+			});
+
+			return { ...res, synced: true };
+		} finally {
+			this.rotationInFlight.delete(containerId);
 		}
 	}
 }

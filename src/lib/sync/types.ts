@@ -70,6 +70,8 @@ export interface SyncSummary {
 	pulledBlobs: number;
 	pushedCalendar?: number;
 	pulledCalendar?: number;
+	skippedUnreadable?: number;
+	skippedFiles?: string[];
 	timestamp: number;
 }
 

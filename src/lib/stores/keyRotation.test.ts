@@ -5,8 +5,41 @@ import {
 	VaultKeyRotatedRemotelyError,
 } from '../crypto/vaultCrypto.js';
 import { VaultDb } from '../storage/vaultDb.js';
+import type { LocalFolderBackend } from '../sync/localFolderAdapter.js';
 import type { RemoteFileMeta, SyncAdapter } from '../sync/types.js';
+import { SyncManager } from './sync.svelte.js';
 import { VaultStore } from './vault.svelte.js';
+
+function createLocalBackend(): { backend: LocalFolderBackend; files: Map<string, string> } {
+	const files = new Map<string, string>();
+	const etags = new Map<string, string>();
+	let counter = 0;
+	const k = (folder: string, rel: string) => `${folder}::${rel}`;
+	const backend: LocalFolderBackend = {
+		async list(folder) {
+			const prefix = `${folder}::`;
+			const out: RemoteFileMeta[] = [];
+			for (const [key, content] of files.entries()) {
+				if (!key.startsWith(prefix)) continue;
+				const path = key.slice(prefix.length);
+				out.push({ path, updatedAt: Date.now(), size: content.length, etag: etags.get(key) });
+			}
+			return out;
+		},
+		async getText(folder, rel) {
+			return files.get(k(folder, rel)) ?? null;
+		},
+		async putText(folder, rel, content) {
+			files.set(k(folder, rel), content);
+			etags.set(k(folder, rel), `l-etag-${++counter}`);
+		},
+		async deleteFile(folder, rel) {
+			files.delete(k(folder, rel));
+			etags.delete(k(folder, rel));
+		},
+	};
+	return { backend, files };
+}
 
 function createMemoryAdapter(): SyncAdapter & { files: Map<string, string> } {
 	const files = new Map<string, string>();
@@ -184,5 +217,131 @@ describe('Master password change & atomic key rotation (Issue #8)', () => {
 		await devB.selectNode(pulledNote!.id);
 		expect(devB.selectedAttachments.map((a) => a.id)).toContain(att.id);
 		expect(devB.calendarItems.map((c) => c.title)).toContain('Kickoff');
+	});
+
+	it('Bug 1a: aborts rotation re-push without overwriting remote when another device edited N and created M', async () => {
+		const adapter = createMemoryAdapter();
+
+		const dbA = new VaultDb(`rot1a-a-${crypto.randomUUID()}`);
+		const devA = new VaultStore(dbA);
+		await devA.createVault('clave-gen-1');
+		const noteN = await devA.createNode(null, 'Nota N', { initialContent: 'v1' });
+		const aSync1 = await devA.syncWithAdapter(adapter, {});
+
+		// B links and syncs
+		const dbB = new VaultDb(`rot1a-b-${crypto.randomUUID()}`);
+		const devB = new VaultStore(dbB);
+		await devB.importRemoteVaultMeta(JSON.parse(adapter.files.get('vault.meta.json')!));
+		await devB.unlock('clave-gen-1');
+		const bSync1 = await devB.syncWithAdapter(adapter, {});
+
+		// B edits N and creates M, then syncs to remote
+		await devB.saveNodeContent(noteN.id, 'editada-por-B');
+		const noteM = await devB.createNode(null, 'Nota M', { initialContent: 'creada-por-B' });
+		await devB.syncWithAdapter(adapter, bSync1.syncedNodeRevs, bSync1.syncedFileEtags);
+		const remoteNBefore = adapter.files.get(`nodes/${noteN.id}.enc`);
+		const remoteMBefore = adapter.files.get(`nodes/${noteM.id}.enc`);
+
+		// A rotates locally WITHOUT syncing first, then tries to push -> MUST abort without overwriting remote!
+		await devA.changeMasterPassword('clave-gen-1', 'clave-gen-2', { iterations: 100_000 });
+		await expect(
+			devA.syncWithAdapter(adapter, aSync1.syncedNodeRevs, aSync1.syncedFileEtags),
+		).rejects.toThrow(/cambi[oó]|remoto/i);
+
+		expect(JSON.parse(adapter.files.get('vault.meta.json')!).keyGeneration).toBe(1);
+		expect(adapter.files.get(`nodes/${noteN.id}.enc`)).toBe(remoteNBefore);
+		expect(adapter.files.get(`nodes/${noteM.id}.enc`)).toBe(remoteMBefore);
+	});
+
+	it('Bug 1b: SyncManager.rotateMasterPasswordWithSync enforces online/connected, pre-syncs B changes before rotating, and blocks concurrent sync', async () => {
+		const { backend } = createLocalBackend();
+		const sync = new SyncManager({ localBackend: backend, isDesktop: () => true });
+		const folder = 'C:\\MockRotate';
+
+		const dbA = new VaultDb(`rot1b-a-${crypto.randomUUID()}`);
+		const devA = new VaultStore(dbA);
+		await devA.createVault('clave-gen-1');
+		const noteN = await devA.createNode(null, 'Nota N', { initialContent: 'v1' });
+		await sync.connectLocalFolder('c-a', 'Personal', folder, devA);
+		await sync.syncNow('c-a', 'Personal', devA);
+
+		// B links, edits N, creates M, and syncs
+		const dbB = new VaultDb(`rot1b-b-${crypto.randomUUID()}`);
+		const devB = new VaultStore(dbB);
+		await devB.importRemoteVaultMeta(JSON.parse((await backend.getText(folder, 'vault.meta.json'))!));
+		await devB.unlock('clave-gen-1');
+		await sync.connectLocalFolder('c-b', 'Personal', folder, devB);
+		await sync.syncNow('c-b', 'Personal', devB);
+		await devB.saveNodeContent(noteN.id, 'editada-por-B');
+		const noteM = await devB.createNode(null, 'Nota M', { initialContent: 'creada-por-B' });
+		await sync.syncNow('c-b', 'Personal', devB);
+
+		// Reject when offline for network provider
+		sync.updateConfig('c-net', 'Net', { provider: 'webdav', webdavUrl: 'https://x.test', webdavUsername: 'u' });
+		sync.online = false;
+		const dbNet = new VaultDb(`rot1b-net-${crypto.randomUUID()}`);
+		const devNet = new VaultStore(dbNet);
+		await devNet.createVault('clave-net-1');
+		await expect(
+			sync.rotateMasterPasswordWithSync('c-net', 'Net', devNet, 'clave-net-1', 'clave-net-2', {
+				iterations: 100_000,
+			}),
+		).rejects.toThrow();
+		sync.online = true;
+
+		// Reject when another sync is currently in progress
+		sync.statusByContainer = { ...sync.statusByContainer, 'c-a': 'syncing' };
+		await expect(
+			sync.rotateMasterPasswordWithSync('c-a', 'Personal', devA, 'clave-gen-1', 'clave-gen-2', {
+				iterations: 100_000,
+			}),
+		).rejects.toThrow();
+		sync.statusByContainer = { ...sync.statusByContainer, 'c-a': 'synced' };
+
+		// A rotates via rotateMasterPasswordWithSync -> pre-syncs B's edit on N and M, then rotates and publishes all under gen 2
+		await sync.rotateMasterPasswordWithSync('c-a', 'Personal', devA, 'clave-gen-1', 'clave-gen-2', {
+			iterations: 100_000,
+		});
+
+		// Fresh device C joins with gen 2 password and decrypts BOTH N (B's edit) and M cleanly!
+		const dbC = new VaultDb(`rot1b-c-${crypto.randomUUID()}`);
+		const devC = new VaultStore(dbC);
+		await devC.importRemoteVaultMeta(JSON.parse((await backend.getText(folder, 'vault.meta.json'))!));
+		await devC.unlock('clave-gen-2');
+		await sync.connectLocalFolder('c-c', 'Personal', folder, devC);
+		await sync.syncNow('c-c', 'Personal', devC);
+
+		expect(await devC.getNodeBodyText(noteN.id)).toBe('editada-por-B');
+		expect(await devC.getNodeBodyText(noteM.id)).toBe('creada-por-B');
+	});
+
+	it('Bug 1c: skips undecryptable remote files without failing the rest of the sync', async () => {
+		const adapter = createMemoryAdapter();
+
+		// Valid vault A pushes healthy note H
+		const dbA = new VaultDb(`rot1c-a-${crypto.randomUUID()}`);
+		const devA = new VaultStore(dbA);
+		await devA.createVault('clave-correcta-1');
+		const noteH = await devA.createNode(null, 'Nota sana', { initialContent: 'ok' });
+		await devA.syncWithAdapter(adapter, {});
+
+		// Foreign vault X drops an envelope encrypted with a DIFFERENT key into the same remote folder
+		const dbX = new VaultDb(`rot1c-x-${crypto.randomUUID()}`);
+		const devX = new VaultStore(dbX);
+		await devX.createVault('clave-ajena-999');
+		const noteX = await devX.createNode(null, 'Ajena', { initialContent: 'ilegible' });
+		const foreignAdapter = createMemoryAdapter();
+		await devX.syncWithAdapter(foreignAdapter, {});
+		adapter.files.set(`nodes/${noteX.id}.enc`, foreignAdapter.files.get(`nodes/${noteX.id}.enc`)!);
+
+		// Fresh device B syncs -> pulls note H cleanly and reports 1 skipped unreadable file!
+		const dbB = new VaultDb(`rot1c-b-${crypto.randomUUID()}`);
+		const devB = new VaultStore(dbB);
+		await devB.importRemoteVaultMeta(JSON.parse(adapter.files.get('vault.meta.json')!));
+		await devB.unlock('clave-correcta-1');
+		const res = await devB.syncWithAdapter(adapter, {});
+
+		expect(await devB.getNodeBodyText(noteH.id)).toBe('ok');
+		expect(res.summary.skippedUnreadable).toBe(1);
 	});
 });
