@@ -40,8 +40,6 @@
 	let driveSpace = $state<GoogleDriveSpace>('appDataFolder');
 	let driveFolder = $state('AoniKeep - Personal');
 	let driveTabName = $state('');
-	let driveClientId = $state('');
-	let driveManualToken = $state('');
 	let localFolderPath = $state('');
 	let webdavUrl = $state('');
 	let webdavBasePath = $state('AoniKeep - Personal');
@@ -175,8 +173,6 @@
 				const { vaultMeta, session } = await syncManager.fetchRemoteVaultMetaFromGoogleDrive({
 					folderName: driveFolder.trim(),
 					space: driveSpace,
-					googleClientId: driveClientId.trim(),
-					manualToken: driveManualToken.trim() || undefined,
 				});
 				pendingAccessToken = session.accessToken;
 				await verifyAndUnlockVault(vaultMeta, drivePassword);
@@ -191,7 +187,6 @@
 
 				syncManager.updateConfig(entry.id, entry.name, {
 					provider: 'google-drive',
-					googleClientId: driveClientId.trim(),
 					googleDriveSpace: driveSpace,
 					folderName: driveFolder.trim(),
 					autoSync: true,
@@ -200,8 +195,6 @@
 				attached = true;
 				await syncManager.syncNow(entry.id, entry.name, store);
 			}
-
-			driveManualToken = '';
 		} catch (err) {
 			if (!attached && pendingAccessToken) {
 				await syncManager.cleanupPendingLinkSession(pendingAccessToken);
@@ -470,22 +463,6 @@
 					<input type="password" bind:value={drivePassword} autocomplete="current-password" placeholder="Ingresá la clave maestra" required disabled={busy} />
 				</label>
 
-				{#if linkProvider === 'google-drive'}
-					<details class="advanced-box">
-						<summary>Opciones avanzadas</summary>
-						<div class="advanced-body">
-							<label class="field">
-								<span>Google OAuth Client ID personalizado <small>(opcional)</small></span>
-								<input type="text" bind:value={driveClientId} placeholder="Dejá vacío para usar el Client ID incluido" disabled={busy} />
-							</label>
-							<label class="field">
-								<span>Token manual (OAuth Bearer)</span>
-								<input type="password" bind:value={driveManualToken} placeholder="Pegar access token…" disabled={busy} />
-							</label>
-						</div>
-					</details>
-				{/if}
-
 				{#if errorMsg}
 					<p class="error" role="alert">{errorMsg}</p>
 				{/if}
@@ -735,27 +712,6 @@
 
 	.file-picker input {
 		display: none;
-	}
-
-	.advanced-box {
-		border: 1px solid var(--border-subtle);
-		border-radius: 9px;
-		padding: 8px 10px;
-		background: var(--bg-surface);
-	}
-
-	.advanced-box summary {
-		cursor: pointer;
-		font-size: 0.8rem;
-		color: var(--fg-muted);
-		user-select: none;
-	}
-
-	.advanced-body {
-		display: flex;
-		flex-direction: column;
-		gap: 10px;
-		margin-top: 10px;
 	}
 
 	.btn-row {

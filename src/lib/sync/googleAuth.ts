@@ -184,7 +184,7 @@ export async function connectGoogleDriveOAuth(options: {
 	if (desktop) {
 		if (!clientId) {
 			throw new Error(
-				'Falta el Client ID de escritorio (VITE_GOOGLE_DESKTOP_CLIENT_ID). Configuralo en el build o en "Opciones avanzadas".',
+				'Falta el Client ID de escritorio (VITE_GOOGLE_DESKTOP_CLIENT_ID) en la configuración de build.',
 			);
 		}
 		const { invoke } = await import('@tauri-apps/api/core');
@@ -204,7 +204,7 @@ export async function connectGoogleDriveOAuth(options: {
 
 	if (!clientId) {
 		throw new Error(
-			'Falta el Client ID web (VITE_GOOGLE_WEB_CLIENT_ID). Configuralo en el build o en "Opciones avanzadas".',
+			'Falta el Client ID web (VITE_GOOGLE_WEB_CLIENT_ID) en la configuración de build.',
 		);
 	}
 	return requestGisAccessToken(clientId, options.space);

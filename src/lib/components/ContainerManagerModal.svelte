@@ -31,8 +31,6 @@
 	let linkIcon = $state('☁️');
 	let linkSpace = $state<GoogleDriveSpace>('appDataFolder');
 	let linkFolder = $state('');
-	let linkClientId = $state('');
-	let linkManualToken = $state('');
 	let linkLocalPath = $state('');
 	let linkWebDavUrl = $state('');
 	let linkWebDavBasePath = $state('');
@@ -133,8 +131,6 @@
 				const { vaultMeta, session } = await syncManager.fetchRemoteVaultMetaFromGoogleDrive({
 					folderName: linkFolder.trim(),
 					space: linkSpace,
-					googleClientId: linkClientId.trim(),
-					manualToken: linkManualToken.trim() || undefined,
 				});
 				pendingAccessToken = session.accessToken;
 
@@ -151,7 +147,6 @@
 
 				syncManager.updateConfig(entry.id, entry.name, {
 					provider: 'google-drive',
-					googleClientId: linkClientId.trim(),
 					googleDriveSpace: linkSpace,
 					folderName: linkFolder.trim(),
 					autoSync: true,
@@ -161,7 +156,6 @@
 				await syncManager.syncNow(entry.id, entry.name, store);
 			}
 
-			linkManualToken = '';
 			onclose();
 		} catch (err) {
 			if (!attached && pendingAccessToken) {
@@ -340,26 +334,6 @@
 						disabled={linking} />
 				</div>
 
-				{#if linkProvider === 'google-drive'}
-					<details class="advanced-box">
-						<summary>Opciones avanzadas</summary>
-						<div class="advanced-body">
-							<input
-								type="text"
-								class="full-input"
-								bind:value={linkClientId}
-								placeholder="Google OAuth Client ID personalizado (opcional)"
-								disabled={linking} />
-							<input
-								type="password"
-								class="full-input"
-								bind:value={linkManualToken}
-								placeholder="O pegar OAuth Bearer Token manual…"
-								disabled={linking} />
-						</div>
-					</details>
-				{/if}
-
 				{#if linkError}
 					<p class="error" role="alert">{linkError}</p>
 				{/if}
@@ -528,8 +502,7 @@
 
 	.input-row input,
 	.field-grid input,
-	.field-grid select,
-	.full-input {
+	.field-grid select {
 		flex: 1;
 		padding: 8px 10px;
 		border-radius: 8px;
@@ -572,27 +545,6 @@
 		background: var(--bg-surface);
 		color: var(--fg-primary);
 		cursor: pointer;
-	}
-
-	.advanced-box {
-		border: 1px solid var(--border-subtle);
-		border-radius: 8px;
-		padding: 7px 10px;
-		background: var(--bg-surface);
-	}
-
-	.advanced-box summary {
-		cursor: pointer;
-		font-size: 0.78rem;
-		color: var(--fg-muted);
-		user-select: none;
-	}
-
-	.advanced-body {
-		display: flex;
-		flex-direction: column;
-		gap: 7px;
-		margin-top: 8px;
 	}
 
 	.error {

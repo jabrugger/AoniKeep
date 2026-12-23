@@ -16,7 +16,6 @@
 	let { containerId, containerName, vault, onclose }: Props = $props();
 
 	let cfg = $state(syncManager.getConfig('', ''));
-	let manualToken = $state('');
 	let webdavPassword = $state('');
 	let pickingFolder = $state(false);
 	let busy = $state(false);
@@ -56,7 +55,6 @@
 	function saveFields() {
 		cfg = syncManager.updateConfig(containerId, containerName, {
 			provider: cfg.provider,
-			googleClientId: cfg.googleClientId,
 			googleDriveSpace: cfg.googleDriveSpace,
 			folderName: cfg.folderName,
 			localFolderPath: cfg.localFolderPath,
@@ -147,17 +145,6 @@
 			localError = err instanceof Error ? err.message : 'No se pudo conectar al servidor WebDAV.';
 		} finally {
 			busy = false;
-		}
-	}
-
-	function handleApplyManualToken() {
-		localError = null;
-		saveFields();
-		try {
-			syncManager.setManualToken(containerId, containerName, manualToken, vault);
-			manualToken = '';
-		} catch (err) {
-			localError = err instanceof Error ? err.message : 'No se pudo aplicar el token.';
 		}
 	}
 
@@ -415,37 +402,6 @@
 				{/if}
 			</div>
 
-			{#if cfg.provider === 'google-drive' || cfg.provider === 'none'}
-				<details class="advanced-box">
-					<summary>Opciones avanzadas</summary>
-					<div class="advanced-body">
-						<label class="field">
-							<span>
-								Google OAuth Client ID personalizado
-								<small>(opcional — alcance <code>{cfg.googleDriveSpace === 'appDataFolder' ? 'drive.appdata' : 'drive.file'}</code>)</small>
-							</span>
-							<input
-								type="text"
-								bind:value={cfg.googleClientId}
-								onblur={saveFields}
-								placeholder="Dejá vacío para usar el Client ID incluido" />
-						</label>
-
-						{#if !connected}
-							<div class="manual-box">
-								<input
-									type="password"
-									bind:value={manualToken}
-									placeholder="Pegar OAuth Bearer Access Token…" />
-								<button type="button" class="sec-btn" onclick={handleApplyManualToken}>
-									Usar token
-								</button>
-							</div>
-						{/if}
-					</div>
-				</details>
-			{/if}
-
 			{#if syncError}
 				<p class="error" role="alert">{syncError}</p>
 			{/if}
@@ -622,42 +578,6 @@
 		color: var(--fg-primary);
 		font-size: 0.8rem;
 		line-height: 1.4;
-	}
-
-	.advanced-box {
-		border: 1px solid var(--border-subtle);
-		border-radius: 9px;
-		padding: 8px 10px;
-		background: var(--bg-surface);
-	}
-
-	.advanced-box summary {
-		cursor: pointer;
-		font-size: 0.8rem;
-		color: var(--fg-muted);
-		user-select: none;
-	}
-
-	.advanced-body {
-		display: flex;
-		flex-direction: column;
-		gap: 10px;
-		margin-top: 10px;
-	}
-
-	.manual-box {
-		display: flex;
-		gap: 6px;
-	}
-
-	.manual-box input {
-		flex: 1;
-		padding: 7px 10px;
-		border-radius: 8px;
-		border: 1px solid var(--border-strong);
-		background: var(--bg-app);
-		color: var(--fg-primary);
-		font-size: 0.84rem;
 	}
 
 	.error {
