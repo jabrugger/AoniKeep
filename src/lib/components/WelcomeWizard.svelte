@@ -32,6 +32,7 @@
 	let newPassword = $state('');
 	let newConfirm = $state('');
 	let newPin = $state('');
+	let newRememberOnDevice = $state(false);
 
 	// 2. Open from sync provider (Google Drive, Local Folder/Syncthing, WebDAV/Nextcloud)
 	const desktopMode = isTauriDesktop();
@@ -81,10 +82,12 @@
 		try {
 			await containers.createInitializedContainer(newName.trim(), newIcon, newPassword, {
 				protectedPin: newPin.trim() || undefined,
+				rememberOnDevice: newRememberOnDevice,
 			});
 			newPassword = '';
 			newConfirm = '';
 			newPin = '';
+			newRememberOnDevice = false;
 		} catch (err) {
 			errorMsg = err instanceof Error ? err.message : 'No se pudo crear el contenedor.';
 		} finally {
@@ -375,6 +378,13 @@
 					<span>PIN para notas protegidas <small>(opcional)</small></span>
 					<input type="password" bind:value={newPin} autocomplete="off" placeholder="Si lo dejás vacío, usará tu clave maestra" disabled={busy} />
 				</label>
+
+				{#if desktopMode}
+					<label class="checkbox-row">
+						<input type="checkbox" bind:checked={newRememberOnDevice} disabled={busy} />
+						<span>Recordar en este equipo (abrir sin pedir clave al iniciar)</span>
+					</label>
+				{/if}
 
 				{#if errorMsg}
 					<p class="error" role="alert">{errorMsg}</p>
@@ -689,6 +699,15 @@
 
 	.field small {
 		color: var(--fg-muted);
+	}
+
+	.checkbox-row {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		font-size: 0.82rem;
+		color: var(--fg-secondary);
+		cursor: pointer;
 	}
 
 	.field input,

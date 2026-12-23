@@ -438,3 +438,103 @@ export async function unlockVaultWithDevicePin(
 		throw new InvalidPasswordError('PIN incorrecto.');
 	}
 }
+
+export interface RememberedKeyPayload {
+	v: 1;
+	vaultId: string;
+	keyGeneration: number;
+	k: string;
+}
+
+/**
+ * Verifies the master password and exports the derived 256-bit vault key (NEVER the raw password)
+ * as a JSON payload suitable strictly for OS-native secure storage (e.g. Windows Credential Manager).
+ */
+export async function exportRememberedKeyPayload(
+	meta: VaultMeta,
+	masterPassword: string,
+): Promise<string> {
+	const rawVaultKey = await deriveExtractableVaultKeyBytes(
+		masterPassword,
+		base64ToBytes(meta.salt),
+		meta.iterations,
+	);
+	try {
+		const vaultKey = await globalThis.crypto.subtle.importKey(
+			'raw',
+			rawVaultKey,
+			{ name: 'AES-GCM' },
+			false,
+			['encrypt', 'decrypt'],
+		);
+		const payload = await decryptJson<{ sentinel: string; vaultId: string }>(
+			vaultKey,
+			meta.verifier,
+		);
+		if (payload.sentinel !== VERIFIER_SENTINEL || payload.vaultId !== meta.vaultId) {
+			throw new InvalidPasswordError();
+		}
+		const record: RememberedKeyPayload = {
+			v: 1,
+			vaultId: meta.vaultId,
+			keyGeneration: meta.keyGeneration ?? 1,
+			k: bytesToBase64(rawVaultKey),
+		};
+		return JSON.stringify(record);
+	} catch (err) {
+		if (err instanceof InvalidPasswordError) throw err;
+		throw new InvalidPasswordError();
+	} finally {
+		rawVaultKey.fill(0);
+	}
+}
+
+/**
+ * Restores a non-extractable AES-256-GCM CryptoKey from an OS keyring payload,
+ * strictly verifying `vaultId`, `keyGeneration`, and `meta.verifier`.
+ */
+export async function unlockVaultWithRememberedKeyPayload(
+	meta: VaultMeta,
+	payloadJson: string,
+): Promise<CryptoKey> {
+	let parsed: RememberedKeyPayload;
+	try {
+		parsed = JSON.parse(payloadJson) as RememberedKeyPayload;
+	} catch {
+		throw new InvalidPasswordError('La llave guardada en este equipo está corrupta.');
+	}
+	if (
+		!parsed ||
+		parsed.v !== 1 ||
+		parsed.vaultId !== meta.vaultId ||
+		(parsed.keyGeneration ?? 1) !== (meta.keyGeneration ?? 1) ||
+		typeof parsed.k !== 'string' ||
+		parsed.k.length === 0
+	) {
+		throw new InvalidPasswordError('La llave guardada en este equipo ya no es válida.');
+	}
+
+	const rawVaultKey = base64ToBytes(parsed.k);
+	try {
+		const vaultKey = await globalThis.crypto.subtle.importKey(
+			'raw',
+			rawVaultKey,
+			{ name: 'AES-GCM' },
+			false,
+			['encrypt', 'decrypt'],
+		);
+		const verifierPayload = await decryptJson<{ sentinel: string; vaultId: string }>(
+			vaultKey,
+			meta.verifier,
+		);
+		if (verifierPayload.sentinel !== VERIFIER_SENTINEL || verifierPayload.vaultId !== meta.vaultId) {
+			throw new InvalidPasswordError('La llave guardada en este equipo no coincide con este contenedor.');
+		}
+		return vaultKey;
+	} catch (err) {
+		if (err instanceof InvalidPasswordError) throw err;
+		throw new InvalidPasswordError('La llave guardada en este equipo no es válida.');
+	} finally {
+		rawVaultKey.fill(0);
+	}
+}

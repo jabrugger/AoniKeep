@@ -1,3 +1,4 @@
+import { defaultDesktopVaultKeyring } from '../storage/deviceKeyring.js';
 import { VaultDb } from '../storage/vaultDb.js';
 import type { VaultMeta } from '../types.js';
 import { VaultStore } from './vault.svelte.js';
@@ -214,6 +215,7 @@ export class ContainersStore {
 		masterPassword: string,
 		options?: {
 			protectedPin?: string;
+			rememberOnDevice?: boolean;
 			afterCreate?: (store: VaultStore) => Promise<void>;
 		},
 	): Promise<{ entry: ContainerEntry; store: VaultStore }> {
@@ -231,6 +233,7 @@ export class ContainersStore {
 		try {
 			await store.createVault(masterPassword, {
 				protectedPin: options?.protectedPin,
+				rememberOnDevice: options?.rememberOnDevice,
 			});
 			if (options?.afterCreate) {
 				await options.afterCreate(store);
@@ -316,9 +319,16 @@ export class ContainersStore {
 		if (store) {
 			store.disableDevicePin();
 			store.disableDeviceBiometric();
+			await store.disableRememberOnDevice();
 			store.lock();
 		}
 		const db = this.dbFactory(entry.dbName);
+		if (!store) {
+			const meta = await db.getVaultMeta();
+			if (meta?.vaultId) {
+				await defaultDesktopVaultKeyring.remove(meta.vaultId).catch(() => {});
+			}
+		}
 		await db.clearAll();
 		await db.close();
 

@@ -46,6 +46,11 @@
 	let bioSuccess = $state<string | null>(null);
 	let bioError = $state<string | null>(null);
 
+	let remMasterPassword = $state('');
+	let remBusy = $state(false);
+	let remSuccess = $state<string | null>(null);
+	let remError = $state<string | null>(null);
+
 	let rotOpen = $state(false);
 	let rotCurrent = $state('');
 	let rotNew = $state('');
@@ -161,6 +166,36 @@
 		bioSuccess = 'Se quitó el desbloqueo biométrico de este dispositivo.';
 	}
 
+	async function handleEnableRememberOnDevice(e: SubmitEvent) {
+		e.preventDefault();
+		remError = null;
+		remSuccess = null;
+		remBusy = true;
+		try {
+			await vault.enableRememberOnDevice(remMasterPassword);
+			remMasterPassword = '';
+			remSuccess = 'Llave guardada en el Administrador de credenciales de Windows. Al reiniciar abrirá directo.';
+		} catch (err) {
+			remError = err instanceof Error ? err.message : 'No se pudo activar Recordar en este equipo.';
+		} finally {
+			remBusy = false;
+		}
+	}
+
+	async function handleDisableRememberOnDevice() {
+		remError = null;
+		remSuccess = null;
+		remBusy = true;
+		try {
+			await vault.disableRememberOnDevice();
+			remSuccess = 'Se quitó la llave guardada de este equipo. Al reiniciar volverá a pedir la clave maestra.';
+		} catch (err) {
+			remError = err instanceof Error ? err.message : 'No se pudo quitar la llave de este equipo.';
+		} finally {
+			remBusy = false;
+		}
+	}
+
 	function handleGenerateRotatedPassword() {
 		const generated = generatePassword({ length: 20 });
 		rotNew = generated;
@@ -274,6 +309,48 @@
 			<p class="intro-note">
 				🔐 Configuración <strong>exclusiva de esta instalación</strong> (nunca se sincroniza a Google Drive). Tu clave maestra sigue siendo la llave principal y siempre podés usarla como respaldo.
 			</p>
+
+			{#if desktopMode}
+				<section class="card-section">
+					<div class="section-head">
+						<h4>💻 Recordar en este equipo</h4>
+						<span class="badge" class:active={vault.hasRememberedKey}>
+							{vault.hasRememberedKey ? 'Activo' : 'Desactivado'}
+						</span>
+					</div>
+					<p class="hint">
+						El contenedor sigue <strong>100% cifrado E2EE</strong> en disco y en la nube. En esta PC de confianza guarda la llave derivada en el Administrador de credenciales de Windows para abrir directo al iniciar sin escribir la clave cada vez.
+					</p>
+					<form class="form" onsubmit={handleEnableRememberOnDevice}>
+						<label class="field">
+							<span>Clave maestra actual (para autorizar)</span>
+							<input
+								type="password"
+								bind:value={remMasterPassword}
+								autocomplete="current-password"
+								placeholder="Ingresá tu clave maestra actual"
+								required
+								disabled={remBusy} />
+						</label>
+						{#if remError}
+							<div class="msg err" role="alert">{remError}</div>
+						{/if}
+						{#if remSuccess}
+							<div class="msg ok" role="status">{remSuccess}</div>
+						{/if}
+						<div class="btn-row">
+							<button type="submit" class="primary-btn" disabled={remBusy}>
+								{remBusy ? 'Guardando…' : vault.hasRememberedKey ? 'Actualizar llave guardada' : 'Activar'}
+							</button>
+							{#if vault.hasRememberedKey}
+								<button type="button" class="danger-btn" disabled={remBusy} onclick={() => void handleDisableRememberOnDevice()}>
+									Quitar de este equipo
+								</button>
+							{/if}
+						</div>
+					</form>
+				</section>
+			{/if}
 
 			<section class="card-section">
 				<div class="section-head">

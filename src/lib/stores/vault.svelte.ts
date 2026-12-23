@@ -12,12 +12,15 @@ import {
 	createDevicePinRecord,
 	createVaultMeta,
 	CURRENT_VAULT_FORMAT_VERSION,
+	exportRememberedKeyPayload,
 	rotateVaultMeta,
 	sha256Hex,
 	unlockVaultWithDevicePin,
+	unlockVaultWithRememberedKeyPayload,
 	verifyAndUnlockVault,
 	verifyPin,
 } from '../crypto/vaultCrypto.js';
+import { defaultDesktopVaultKeyring, type VaultKeyringBackend } from '../storage/deviceKeyring.js';
 import {
 	clearDevicePinRecord,
 	loadDevicePinRecord,
@@ -85,10 +88,13 @@ export class VaultStore {
 	hasDevicePin = $state(false);
 	devicePinRequirePasswordOnRestart = $state(false);
 	hasDeviceBiometric = $state(false);
+	hasRememberedKey = $state(false);
 	upgradeRequiredError = $state<string | null>(null);
 	error = $state<string | null>(null);
 
 	private db: VaultDb;
+	private keyring: VaultKeyringBackend;
+	private manualLockRequested = false;
 	private key: CryptoKey | null = null;
 	private bodyCache = new Map<string, NodeBody>();
 	private objectUrlCache = new Map<string, string>();
@@ -163,8 +169,13 @@ export class VaultStore {
 		})(),
 	);
 
-	constructor(db?: VaultDb) {
+	get supportsRememberOnDevice(): boolean {
+		return this.keyring.isSupported();
+	}
+
+	constructor(db?: VaultDb, keyring: VaultKeyringBackend = defaultDesktopVaultKeyring) {
 		this.db = db ?? new VaultDb();
+		this.keyring = keyring;
 	}
 
 	async init(): Promise<void> {
@@ -176,6 +187,7 @@ export class VaultStore {
 			this.hasDevicePin = false;
 			this.devicePinRequirePasswordOnRestart = false;
 			this.hasDeviceBiometric = false;
+			this.hasRememberedKey = false;
 			this.upgradeRequiredError = null;
 			this.status = 'uninitialized';
 			return;
@@ -189,7 +201,23 @@ export class VaultStore {
 				err instanceof Error ? err.message : 'Actualizá AoniKeep para abrir este contenedor.';
 		}
 		this.refreshDevicePinState();
+		this.hasRememberedKey = this.keyring.isSupported()
+			? await this.keyring.has(meta.vaultId)
+			: false;
 		this.status = 'locked';
+		if (this.hasRememberedKey && !this.manualLockRequested && !this.upgradeRequiredError) {
+			await this.tryAutoUnlockFromKeyring();
+		}
+	}
+
+	private async tryAutoUnlockFromKeyring(): Promise<void> {
+		if (!this.vaultMeta || !this.keyring.isSupported()) return;
+		try {
+			await this.unlockWithRememberedKey();
+		} catch {
+			// Invalid/stale keyring entry already cleaned up; keep locked cleanly.
+			this.status = 'locked';
+		}
 	}
 
 	refreshDevicePinState(): void {
@@ -216,9 +244,10 @@ export class VaultStore {
 
 	async createVault(
 		password: string,
-		options?: { protectedPin?: string; autoLockMinutes?: number },
+		options?: { protectedPin?: string; autoLockMinutes?: number; rememberOnDevice?: boolean },
 	): Promise<void> {
 		this.error = null;
+		this.manualLockRequested = false;
 		const { meta, key } = await createVaultMeta(password, options);
 		await this.db.putVaultMeta(meta);
 		this.vaultMeta = meta;
@@ -230,6 +259,13 @@ export class VaultStore {
 		this.lastSnapshotAt.clear();
 		this.unlockedProtectedIds = new Set();
 		this.status = 'unlocked';
+		if (options?.rememberOnDevice && this.keyring.isSupported()) {
+			const payload = await exportRememberedKeyPayload(meta, password);
+			await this.keyring.save(meta.vaultId, payload);
+			this.hasRememberedKey = true;
+		} else {
+			this.hasRememberedKey = false;
+		}
 		this.resetAutoLock();
 
 		// Create a welcoming root node so the user starts with something immediately usable.
@@ -241,13 +277,63 @@ export class VaultStore {
 		await this.selectNode(welcome.id);
 	}
 
-	async unlock(password: string): Promise<void> {
+	async unlock(password: string, options?: { rememberOnDevice?: boolean }): Promise<void> {
 		if (!this.vaultMeta) throw new Error('No hay bóveda inicializada');
 		assertVaultFormatCompatible(this.vaultMeta);
 		this.error = null;
+		this.manualLockRequested = false;
 		const key = await verifyAndUnlockVault(this.vaultMeta, password);
 		resetDevicePinFailedAttempts(this.vaultMeta.vaultId);
+		if (options?.rememberOnDevice && this.keyring.isSupported()) {
+			const payload = await exportRememberedKeyPayload(this.vaultMeta, password);
+			await this.keyring.save(this.vaultMeta.vaultId, payload);
+			this.hasRememberedKey = true;
+		}
 		await this.finishUnlock(key);
+	}
+
+	async unlockWithRememberedKey(): Promise<void> {
+		if (!this.vaultMeta) throw new Error('No hay bóveda inicializada');
+		assertVaultFormatCompatible(this.vaultMeta);
+		this.error = null;
+		const payload = await this.keyring.load(this.vaultMeta.vaultId);
+		if (!payload) {
+			this.hasRememberedKey = false;
+			throw new Error('No hay llave guardada en este equipo. Usá tu clave maestra.');
+		}
+		try {
+			const key = await unlockVaultWithRememberedKeyPayload(this.vaultMeta, payload);
+			this.manualLockRequested = false;
+			resetDevicePinFailedAttempts(this.vaultMeta.vaultId);
+			await this.finishUnlock(key);
+		} catch (err) {
+			await this.keyring.remove(this.vaultMeta.vaultId).catch(() => {});
+			this.hasRememberedKey = false;
+			throw err instanceof Error
+				? err
+				: new Error('La llave guardada en este equipo ya no es válida. Usá tu clave maestra.');
+		}
+	}
+
+	async enableRememberOnDevice(masterPassword: string): Promise<void> {
+		if (!this.vaultMeta || this.status !== 'unlocked') {
+			throw new Error('Desbloqueá el contenedor para recordar la llave en este equipo.');
+		}
+		if (!this.keyring.isSupported()) {
+			throw new Error('Recordar en este equipo solo está disponible en la app de escritorio.');
+		}
+		const payload = await exportRememberedKeyPayload(this.vaultMeta, masterPassword);
+		await this.keyring.save(this.vaultMeta.vaultId, payload);
+		this.hasRememberedKey = true;
+	}
+
+	async disableRememberOnDevice(): Promise<void> {
+		if (!this.vaultMeta) {
+			this.hasRememberedKey = false;
+			return;
+		}
+		await this.keyring.remove(this.vaultMeta.vaultId).catch(() => {});
+		this.hasRememberedKey = false;
 	}
 
 	async unlockWithPin(pin: string): Promise<void> {
@@ -361,6 +447,7 @@ export class VaultStore {
 		this.vaultMeta = nextMeta;
 		this.disableDevicePin();
 		this.disableDeviceBiometric();
+		await this.disableRememberOnDevice();
 		this.resetAutoLock();
 
 		return {
@@ -428,6 +515,7 @@ export class VaultStore {
 	}
 
 	lock(): void {
+		this.manualLockRequested = true;
 		this.clearAutoLock();
 		this.revokeAllObjectUrls();
 		void clearClipboardSecret();

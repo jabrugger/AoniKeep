@@ -24,9 +24,11 @@
 	let confirmPassword = $state('');
 	let protectedPin = $state('');
 	let devicePin = $state('');
+	let rememberOnDevice = $state(false);
 	let unlockMode = $state<'pin' | 'password'>('password');
 	let busy = $state(false);
 	let bioBusy = $state(false);
+	let remBusy = $state(false);
 	let errorMsg = $state<string | null>(null);
 
 	const isSetup = $derived(vault.status === 'uninitialized');
@@ -49,6 +51,19 @@
 				err instanceof Error ? err.message : 'No se pudo desbloquear con huella / biometría.';
 		} finally {
 			bioBusy = false;
+		}
+	}
+
+	async function handleRememberedUnlock() {
+		errorMsg = null;
+		remBusy = true;
+		try {
+			await vault.unlockWithRememberedKey();
+		} catch (err) {
+			errorMsg =
+				err instanceof Error ? err.message : 'No se pudo abrir con la llave guardada en este equipo.';
+		} finally {
+			remBusy = false;
 		}
 	}
 
@@ -93,13 +108,15 @@
 			if (isSetup) {
 				await vault.createVault(password, {
 					protectedPin: protectedPin.trim() || undefined,
+					rememberOnDevice,
 				});
 			} else {
-				await vault.unlock(password);
+				await vault.unlock(password, { rememberOnDevice });
 			}
 			password = '';
 			confirmPassword = '';
 			protectedPin = '';
+			rememberOnDevice = false;
 		} catch (err) {
 			errorMsg = err instanceof Error ? err.message : 'No se pudo abrir la bóveda.';
 		} finally {
@@ -137,6 +154,17 @@
 					? 'Hay una notificación pendiente en este contenedor.'
 					: `Hay ${pendingNotificationsCount} notificaciones pendientes en este contenedor.`} Desbloquealo para ver el detalle.
 			</div>
+		{/if}
+
+		{#if !isSetup && vault.hasRememberedKey}
+			<button
+				type="button"
+				class="bio-btn"
+				disabled={busy || bioBusy || remBusy}
+				onclick={() => void handleRememberedUnlock()}>
+				{remBusy ? 'Abriendo contenedor…' : '🔓 Abrir con llave guardada en este equipo'}
+			</button>
+			<div class="divider"><span>o</span></div>
 		{/if}
 
 		{#if !isSetup && vault.hasDeviceBiometric}
@@ -198,11 +226,18 @@
 				</label>
 			{/if}
 
+			{#if vault.supportsRememberOnDevice && (isSetup || unlockMode === 'password')}
+				<label class="remember-row">
+					<input type="checkbox" bind:checked={rememberOnDevice} disabled={busy || bioBusy || remBusy} />
+					<span>Recordar en este equipo (Administrador de credenciales de Windows)</span>
+				</label>
+			{/if}
+
 			{#if errorMsg}
 				<p class="error" role="alert">{errorMsg}</p>
 			{/if}
 
-			<button type="submit" class="primary-btn" disabled={busy || bioBusy}>
+			<button type="submit" class="primary-btn" disabled={busy || bioBusy || remBusy}>
 				{#if busy}
 					{isSetup ? 'Creando bóveda cifrada…' : 'Descifrando bóveda…'}
 				{:else if !isSetup && unlockMode === 'pin' && vault.hasDevicePin}
@@ -423,5 +458,14 @@
 		color: var(--fg-secondary);
 		font-size: 0.78rem;
 		text-align: center;
+	}
+
+	.remember-row {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		font-size: 0.8rem;
+		color: var(--fg-secondary);
+		cursor: pointer;
 	}
 </style>

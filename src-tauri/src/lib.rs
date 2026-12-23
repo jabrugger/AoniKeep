@@ -3,6 +3,7 @@ mod google_oauth;
 mod local_backup;
 mod sync_adapters;
 mod updater;
+mod vault_keyring;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -39,6 +40,10 @@ pub fn run() {
             sync_adapters::webdav_get_text,
             sync_adapters::webdav_put_text,
             sync_adapters::webdav_delete,
+            vault_keyring::vault_keyring_save,
+            vault_keyring::vault_keyring_load,
+            vault_keyring::vault_keyring_has,
+            vault_keyring::vault_keyring_delete,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AoniKeep");
