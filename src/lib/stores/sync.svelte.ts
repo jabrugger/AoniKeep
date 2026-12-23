@@ -1079,9 +1079,11 @@ export class SyncManager {
 
 		const res = await vault.relinkWithRotatedRemoteMeta(oldPassword, newPassword, remoteMeta);
 
-		// Reset cached ETags so we re-pull gen-2 envelopes, while keeping syncedNodeRevs intact!
+		// Reset cached ETags and pre-rotation writeIds so rotated gen-2 envelopes do not look like
+		// same-rev Syncthing conflicts, while keeping syncedNodeRevs intact!
 		this.updateConfig(containerId, containerName, {
 			syncedFileEtags: {},
+			syncedNodeWriteIds: {},
 		});
 		this.keyRotationRequiredByContainer = {
 			...this.keyRotationRequiredByContainer,
