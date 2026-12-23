@@ -28,6 +28,7 @@ export interface DesktopResidentSettings {
 	startMinimizedWithWindows: boolean;
 	keepInTrayOnClose: boolean;
 	lockOnMinimizeToTray: boolean;
+	globalHotkey: string;
 }
 
 export type WebNotificationPermission = 'default' | 'granted' | 'denied' | 'unsupported';
@@ -72,6 +73,7 @@ export class ReminderManager {
 		startMinimizedWithWindows: false,
 		keepInTrayOnClose: true,
 		lockOnMinimizeToTray: false,
+		globalHotkey: 'Ctrl+Alt+K',
 	});
 	desktopSettingsLoaded = $state(false);
 
@@ -313,9 +315,13 @@ export class ReminderManager {
 		try {
 			const { invoke } = await import('@tauri-apps/api/core');
 			const loaded = await invoke<DesktopResidentSettings>('get_desktop_resident_settings');
-			this.desktopSettings = loaded;
+			const normalized: DesktopResidentSettings = {
+				...loaded,
+				globalHotkey: loaded.globalHotkey ?? 'Ctrl+Alt+K',
+			};
+			this.desktopSettings = normalized;
 			this.desktopSettingsLoaded = true;
-			return loaded;
+			return normalized;
 		} catch {
 			return this.desktopSettings;
 		}
@@ -334,6 +340,7 @@ export class ReminderManager {
 			startMinimizedWithWindows: next.startMinimizedWithWindows,
 			keepInTrayOnClose: next.keepInTrayOnClose,
 			lockOnMinimizeToTray: next.lockOnMinimizeToTray,
+			globalHotkey: next.globalHotkey,
 		});
 		this.desktopSettings = saved;
 		this.desktopSettingsLoaded = true;

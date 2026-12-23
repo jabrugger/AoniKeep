@@ -13,9 +13,28 @@
 	let { onclose, onopenitem }: Props = $props();
 
 	const desktopMode = isTauriDesktop();
+	const HOTKEY_PRESETS = [
+		{ value: 'Ctrl+Alt+K', label: 'Ctrl+Alt+K (predeterminado)' },
+		{ value: 'Ctrl+Alt+N', label: 'Ctrl+Alt+N' },
+		{ value: 'Ctrl+Shift+Space', label: 'Ctrl+Shift+Space' },
+		{ value: 'Ctrl+Alt+A', label: 'Ctrl+Alt+A' },
+		{ value: '', label: 'Desactivado' },
+	];
 	let savingDesktop = $state(false);
 	let statusMessage = $state<string | null>(null);
 	let errorMessage = $state<string | null>(null);
+
+	const hotkeyOptions = $derived(
+		HOTKEY_PRESETS.some((o) => o.value === reminderManager.desktopSettings.globalHotkey)
+			? HOTKEY_PRESETS
+			: [
+					{
+						value: reminderManager.desktopSettings.globalHotkey,
+						label: reminderManager.desktopSettings.globalHotkey,
+					},
+					...HOTKEY_PRESETS,
+				],
+	);
 
 	function resolveItemIfUnlocked(alert: FiredReminderAlert): CalendarItem | null {
 		const store = containers.getStore(alert.containerId);
@@ -67,6 +86,27 @@
 				: 'Al cerrar la ventana, AoniKeep se cerrará por completo.';
 		} catch (err) {
 			errorMessage = err instanceof Error ? err.message : 'No se pudo actualizar la configuración.';
+		} finally {
+			savingDesktop = false;
+		}
+	}
+
+	async function handleChangeGlobalHotkey(e: Event) {
+		const select = e.currentTarget as HTMLSelectElement;
+		const nextHotkey = select.value;
+		savingDesktop = true;
+		errorMessage = null;
+		statusMessage = null;
+		try {
+			const saved = await reminderManager.updateDesktopResidentSettings({
+				globalHotkey: nextHotkey,
+			});
+			statusMessage = saved.globalHotkey
+				? `Atajo global activado: ${saved.globalHotkey}`
+				: 'Atajo global desactivado.';
+		} catch (err) {
+			select.value = reminderManager.desktopSettings.globalHotkey;
+			errorMessage = err instanceof Error ? err.message : 'No se pudo actualizar el atajo global.';
 		} finally {
 			savingDesktop = false;
 		}
@@ -132,6 +172,20 @@
 							<strong>Mantener en bandeja al cerrar la ventana</strong>
 							<small>Para salir completamente usá clic derecho en el ícono de bandeja → "Salir".</small>
 						</span>
+					</label>
+					<label class="select-row">
+						<span>
+							<strong>Atajo global para abrir / ocultar</strong>
+							<small>Presionalo desde cualquier programa de Windows para traer AoniKeep al frente o volver a ocultarlo en la bandeja.</small>
+						</span>
+						<select
+							value={reminderManager.desktopSettings.globalHotkey}
+							disabled={savingDesktop}
+							onchange={handleChangeGlobalHotkey}>
+							{#each hotkeyOptions as opt (opt.value)}
+								<option value={opt.value}>{opt.label}</option>
+							{/each}
+						</select>
 					</label>
 					<div class="actions-inline">
 						<button type="button" class="btn" onclick={() => void handleTestNotification()}>
@@ -320,6 +374,34 @@
 	.toggle-row small {
 		color: var(--fg-secondary);
 		font-size: 0.76rem;
+	}
+
+	.select-row {
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+		font-size: 0.85rem;
+		color: var(--fg-primary);
+	}
+
+	.select-row span {
+		display: flex;
+		flex-direction: column;
+		gap: 0.1rem;
+	}
+
+	.select-row small {
+		color: var(--fg-secondary);
+		font-size: 0.76rem;
+	}
+
+	.select-row select {
+		padding: 0.42rem 0.6rem;
+		border-radius: 6px;
+		border: 1px solid var(--border);
+		background: var(--bg-surface);
+		color: var(--fg-primary);
+		font-size: 0.84rem;
 	}
 
 	.actions-inline {

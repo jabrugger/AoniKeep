@@ -20,6 +20,115 @@ const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\R
 #[cfg(target_os = "windows")]
 const WINDOWS_RUN_VALUE: &str = "AoniKeep";
 
+const DEFAULT_GLOBAL_HOTKEY: &str = "Ctrl+Alt+K";
+const TRAY_ID: &str = "aonikeep-tray";
+
+pub const MOD_ALT: u32 = 0x0001;
+pub const MOD_CONTROL: u32 = 0x0002;
+pub const MOD_SHIFT: u32 = 0x0004;
+pub const MOD_WIN: u32 = 0x0008;
+#[cfg(target_os = "windows")]
+const MOD_NOREPEAT: u32 = 0x4000;
+
+fn default_global_hotkey() -> String {
+    DEFAULT_GLOBAL_HOTKEY.to_string()
+}
+
+fn tray_tooltip_text(hotkey: &str) -> String {
+    let trimmed = hotkey.trim();
+    if trimmed.is_empty() {
+        "AoniKeep".to_string()
+    } else {
+        format!("AoniKeep ({trimmed})")
+    }
+}
+
+/// Parses a human-readable hotkey like "Ctrl+Alt+K" or "Ctrl+Shift+Space" into
+/// `(win32_modifiers, virtual_key, canonical_label)`. Returns `Ok(None)` when disabled.
+pub fn parse_hotkey(input: &str) -> Result<Option<(u32, u32, String)>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("desactivado")
+    {
+        return Ok(None);
+    }
+
+    let mut mods: u32 = 0;
+    let mut key_info: Option<(u32, String)> = None;
+
+    for raw_part in trimmed.split('+') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            return Err("Formato de atajo inválido (segmento vacío).".to_string());
+        }
+        let lower = part.to_ascii_lowercase();
+        match lower.as_str() {
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "alt" => mods |= MOD_ALT,
+            "shift" => mods |= MOD_SHIFT,
+            "win" | "super" | "meta" => mods |= MOD_WIN,
+            _ => {
+                if key_info.is_some() {
+                    return Err("El atajo solo puede contener una tecla principal.".to_string());
+                }
+                let parsed_key = if lower == "space" || lower == "espacio" {
+                    Some((0x20u32, "Space".to_string()))
+                } else if part.len() == 1 {
+                    let ch = part.chars().next().unwrap().to_ascii_uppercase();
+                    if ch.is_ascii_alphabetic() || ch.is_ascii_digit() {
+                        Some((ch as u32, ch.to_string()))
+                    } else {
+                        None
+                    }
+                } else if let Some(rest) = lower.strip_prefix('f') {
+                    match rest.parse::<u32>() {
+                        Ok(n) if (1..=12).contains(&n) => {
+                            Some((0x70 + (n - 1), format!("F{n}")))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                match parsed_key {
+                    Some(info) => key_info = Some(info),
+                    None => {
+                        return Err(format!(
+                            "Tecla no soportada en el atajo global: \"{part}\". Usá A–Z, 0–9, F1–F12 o Space."
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if mods == 0 {
+        return Err("El atajo global debe incluir al menos un modificador (Ctrl, Alt, Shift o Win).".to_string());
+    }
+    let (vk, key_label) = key_info
+        .ok_or_else(|| "El atajo global debe incluir una tecla principal (ej: K, Space, F9).".to_string())?;
+
+    let mut labels = Vec::new();
+    if mods & MOD_CONTROL != 0 {
+        labels.push("Ctrl");
+    }
+    if mods & MOD_ALT != 0 {
+        labels.push("Alt");
+    }
+    if mods & MOD_SHIFT != 0 {
+        labels.push("Shift");
+    }
+    if mods & MOD_WIN != 0 {
+        labels.push("Win");
+    }
+    labels.push(&key_label);
+
+    Ok(Some((mods, vk, labels.join("+"))))
+}
+
 static KEEP_IN_TRAY_ON_CLOSE: AtomicBool = AtomicBool::new(true);
 static LOCK_ON_MINIMIZE_TO_TRAY: AtomicBool = AtomicBool::new(false);
 static ALLOW_APP_EXIT: AtomicBool = AtomicBool::new(false);
@@ -31,6 +140,8 @@ pub struct DesktopResidentSettings {
     pub keep_in_tray_on_close: bool,
     #[serde(default)]
     pub lock_on_minimize_to_tray: bool,
+    #[serde(default = "default_global_hotkey")]
+    pub global_hotkey: String,
 }
 
 impl Default for DesktopResidentSettings {
@@ -39,6 +150,7 @@ impl Default for DesktopResidentSettings {
             start_minimized_with_windows: false,
             keep_in_tray_on_close: true,
             lock_on_minimize_to_tray: false,
+            global_hotkey: default_global_hotkey(),
         }
     }
 }
@@ -130,23 +242,251 @@ pub fn restore_main_window(app: &AppHandle) {
     }
 }
 
+pub fn toggle_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let is_visible = window.is_visible().unwrap_or(false);
+        let is_minimized = window.is_minimized().unwrap_or(false);
+        let is_focused = window.is_focused().unwrap_or(false);
+        if is_visible && !is_minimized && is_focused {
+            if KEEP_IN_TRAY_ON_CLOSE.load(Ordering::Relaxed) {
+                let _ = window.hide();
+            } else {
+                let _ = window.minimize();
+            }
+            if LOCK_ON_MINIMIZE_TO_TRAY.load(Ordering::Relaxed) {
+                let _ = app.emit("aonikeep://lock-all", ());
+            }
+            return;
+        }
+    }
+    restore_main_window(app);
+}
+
+#[cfg(target_os = "windows")]
+mod win_hotkey {
+    use super::{parse_hotkey, toggle_main_window, MOD_NOREPEAT};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{mpsc, Mutex, OnceLock};
+    use std::time::Duration;
+    use tauri::AppHandle;
+
+    const HOTKEY_ID: i32 = 1;
+    const WM_QUIT: u32 = 0x0012;
+    const WM_HOTKEY: u32 = 0x0312;
+    const WM_APP_RELOAD_HOTKEY: u32 = 0x8001;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct POINT {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct MSG {
+        hwnd: isize,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: POINT,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterHotKey(h_wnd: isize, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(h_wnd: isize, id: i32) -> i32;
+        fn GetMessageW(
+            lp_msg: *mut MSG,
+            h_wnd: isize,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+        ) -> i32;
+        fn PeekMessageW(
+            lp_msg: *mut MSG,
+            h_wnd: isize,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
+        ) -> i32;
+        fn PostThreadMessageW(id_thread: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    struct ReloadRequest {
+        target: Option<(u32, u32, String)>,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    }
+
+    static HOTKEY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    static PENDING_RELOAD: OnceLock<Mutex<Option<ReloadRequest>>> = OnceLock::new();
+
+    fn pending_reload_slot() -> &'static Mutex<Option<ReloadRequest>> {
+        PENDING_RELOAD.get_or_init(|| Mutex::new(None))
+    }
+
+    pub fn start(app: AppHandle, initial_hotkey: &str) {
+        if HOTKEY_THREAD_ID.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        let initial_parsed = match parse_hotkey(initial_hotkey) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                eprintln!("[AoniKeep] Atajo global inválido ({initial_hotkey}): {err}");
+                None
+            }
+        };
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<u32>(1);
+        let spawn_res = std::thread::Builder::new()
+            .name("aonikeep-hotkey".to_string())
+            .spawn(move || unsafe {
+                let mut msg = MSG::default();
+                // Ensure the thread's Win32 message queue exists before exposing its thread id.
+                let _ = PeekMessageW(&mut msg, 0, 0, 0, 0);
+                let tid = GetCurrentThreadId();
+
+                let mut active: Option<(u32, u32)> = None;
+                if let Some((mods, vk, label)) = initial_parsed {
+                    if RegisterHotKey(0, HOTKEY_ID, mods | MOD_NOREPEAT, vk) != 0 {
+                        active = Some((mods, vk));
+                    } else {
+                        eprintln!(
+                            "[AoniKeep] No se pudo registrar el atajo global {label}: ya está en uso."
+                        );
+                    }
+                }
+
+                HOTKEY_THREAD_ID.store(tid, Ordering::SeqCst);
+                let _ = ready_tx.send(tid);
+
+                while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                    if msg.message == WM_HOTKEY && msg.w_param == HOTKEY_ID as usize {
+                        let handle = app.clone();
+                        let _ = app.run_on_main_thread(move || toggle_main_window(&handle));
+                    } else if msg.message == WM_APP_RELOAD_HOTKEY {
+                        let req_opt = pending_reload_slot()
+                            .lock()
+                            .ok()
+                            .and_then(|mut guard| guard.take());
+                        if let Some(req) = req_opt {
+                            let prev = active;
+                            if prev.is_some() {
+                                let _ = UnregisterHotKey(0, HOTKEY_ID);
+                                active = None;
+                            }
+
+                            let result = match req.target {
+                                None => Ok(()),
+                                Some((mods, vk, label)) => {
+                                    if RegisterHotKey(0, HOTKEY_ID, mods | MOD_NOREPEAT, vk) != 0 {
+                                        active = Some((mods, vk));
+                                        Ok(())
+                                    } else {
+                                        if let Some((pm, pvk)) = prev {
+                                            if RegisterHotKey(0, HOTKEY_ID, pm | MOD_NOREPEAT, pvk)
+                                                != 0
+                                            {
+                                                active = Some((pm, pvk));
+                                            }
+                                        }
+                                        Err(format!(
+                                            "El atajo {label} ya está en uso por otra aplicación de Windows."
+                                        ))
+                                    }
+                                }
+                            };
+                            let _ = req.reply.send(result);
+                        }
+                    }
+                }
+
+                if active.is_some() {
+                    let _ = UnregisterHotKey(0, HOTKEY_ID);
+                }
+                HOTKEY_THREAD_ID.store(0, Ordering::SeqCst);
+            });
+
+        if spawn_res.is_ok() {
+            let _ = ready_rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
+
+    pub fn apply(hotkey: &str) -> Result<String, String> {
+        let parsed = parse_hotkey(hotkey)?;
+        let canonical = parsed
+            .as_ref()
+            .map(|(_, _, label)| label.clone())
+            .unwrap_or_default();
+
+        let tid = HOTKEY_THREAD_ID.load(Ordering::SeqCst);
+        if tid == 0 {
+            return Ok(canonical);
+        }
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        {
+            let mut slot = pending_reload_slot()
+                .lock()
+                .map_err(|_| "Error interno al actualizar el atajo global.".to_string())?;
+            *slot = Some(ReloadRequest {
+                target: parsed,
+                reply: reply_tx,
+            });
+        }
+
+        let posted = unsafe { PostThreadMessageW(tid, WM_APP_RELOAD_HOTKEY, 0, 0) };
+        if posted == 0 {
+            if let Ok(mut slot) = pending_reload_slot().lock() {
+                let _ = slot.take();
+            }
+            return Err("No se pudo comunicar con el controlador de atajos de Windows.".to_string());
+        }
+
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "Tiempo de espera agotado al registrar el atajo global.".to_string())??;
+
+        Ok(canonical)
+    }
+
+    pub fn stop() {
+        let tid = HOTKEY_THREAD_ID.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
+            }
+        }
+    }
+}
+
 pub fn setup_desktop_resident(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let settings = load_persisted_settings(app.handle());
     KEEP_IN_TRAY_ON_CLOSE.store(settings.keep_in_tray_on_close, Ordering::Relaxed);
     LOCK_ON_MINIMIZE_TO_TRAY.store(settings.lock_on_minimize_to_tray, Ordering::Relaxed);
 
+    #[cfg(target_os = "windows")]
+    win_hotkey::start(app.handle().clone(), &settings.global_hotkey);
+
     let open_item = MenuItem::with_id(app, "open", "Abrir AoniKeep", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
 
-    let mut tray_builder = TrayIconBuilder::with_id("aonikeep-tray")
+    let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip("AoniKeep")
+        .tooltip(tray_tooltip_text(&settings.global_hotkey))
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => restore_main_window(app),
             "quit" => {
                 ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
+                #[cfg(target_os = "windows")]
+                win_hotkey::stop();
                 app.exit(0);
             }
             _ => {}
@@ -214,7 +554,19 @@ pub fn set_desktop_resident_settings(
     start_minimized_with_windows: bool,
     keep_in_tray_on_close: bool,
     lock_on_minimize_to_tray: Option<bool>,
+    global_hotkey: Option<String>,
 ) -> Result<DesktopResidentSettings, String> {
+    let current = load_persisted_settings(&app);
+    let requested_hotkey = global_hotkey.unwrap_or(current.global_hotkey);
+
+    #[cfg(target_os = "windows")]
+    let canonical_hotkey = win_hotkey::apply(&requested_hotkey)?;
+
+    #[cfg(not(target_os = "windows"))]
+    let canonical_hotkey = parse_hotkey(&requested_hotkey)?
+        .map(|(_, _, label)| label)
+        .unwrap_or_default();
+
     #[cfg(target_os = "windows")]
     apply_windows_autostart(start_minimized_with_windows)?;
 
@@ -225,10 +577,16 @@ pub fn set_desktop_resident_settings(
         start_minimized_with_windows,
         keep_in_tray_on_close,
         lock_on_minimize_to_tray: lock_min,
+        global_hotkey: canonical_hotkey,
     };
     KEEP_IN_TRAY_ON_CLOSE.store(keep_in_tray_on_close, Ordering::Relaxed);
     LOCK_ON_MINIMIZE_TO_TRAY.store(lock_min, Ordering::Relaxed);
     save_persisted_settings(&app, &settings)?;
+
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(tray_tooltip_text(&settings.global_hotkey)));
+    }
+
     Ok(settings)
 }
 
@@ -268,5 +626,45 @@ $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershe
     {
         let _ = (title, body);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hotkey_canonicalizes_valid_combos() {
+        assert_eq!(
+            parse_hotkey("Ctrl+Alt+K").unwrap(),
+            Some((MOD_CONTROL | MOD_ALT, b'K' as u32, "Ctrl+Alt+K".to_string()))
+        );
+        assert_eq!(
+            parse_hotkey("shift + ctrl + space").unwrap(),
+            Some((MOD_CONTROL | MOD_SHIFT, 0x20, "Ctrl+Shift+Space".to_string()))
+        );
+        assert_eq!(
+            parse_hotkey("alt+f12").unwrap(),
+            Some((MOD_ALT, 0x7B, "Alt+F12".to_string()))
+        );
+        assert_eq!(parse_hotkey("").unwrap(), None);
+        assert_eq!(parse_hotkey("none").unwrap(), None);
+        assert_eq!(parse_hotkey("Desactivado").unwrap(), None);
+    }
+
+    #[test]
+    fn parse_hotkey_rejects_invalid_combos() {
+        assert!(parse_hotkey("K").is_err());
+        assert!(parse_hotkey("Ctrl+Alt").is_err());
+        assert!(parse_hotkey("Ctrl+Nope").is_err());
+        assert!(parse_hotkey("Ctrl+A+B").is_err());
+        assert!(parse_hotkey("Ctrl++K").is_err());
+    }
+
+    #[test]
+    fn desktop_settings_deserialize_defaults_global_hotkey() {
+        let json = r#"{"startMinimizedWithWindows":false,"keepInTrayOnClose":true}"#;
+        let settings: DesktopResidentSettings = serde_json::from_str(json).unwrap();
+        assert_eq!(settings.global_hotkey, "Ctrl+Alt+K");
     }
 }
