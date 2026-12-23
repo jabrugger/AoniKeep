@@ -32,7 +32,8 @@
         "language": "es-ES"
       },
       "nsis": {
-        "languages": ["SpanishInternational"]
+        "languages": ["SpanishInternational"],
+        "installerHooks": "windows/hooks.nsh"
       }
     },
     "icon": [
