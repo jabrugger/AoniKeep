@@ -7,6 +7,8 @@
 		containerName?: string;
 		containerIcon?: string;
 		pendingNotificationsCount?: number;
+		blindSyncing?: boolean;
+		stagedCount?: number;
 	}
 
 	let {
@@ -14,6 +16,8 @@
 		containerName = 'AoniKeep',
 		containerIcon = '🌲',
 		pendingNotificationsCount = 0,
+		blindSyncing = false,
+		stagedCount = 0,
 	}: Props = $props();
 
 	let password = $state('');
@@ -222,6 +226,16 @@
 			{/if}
 		</form>
 		{/if}
+
+		{#if !isSetup && (blindSyncing || stagedCount > 0)}
+			<div class="blind-sync-pill" role="status">
+				{#if blindSyncing}
+					🔄 Sincronizando sobres cifrados…
+				{:else}
+					☁️ {stagedCount} {stagedCount === 1 ? 'cambio cifrado descargado' : 'cambios cifrados descargados'} — se aplican al desbloquear
+				{/if}
+			</div>
+		{/if}
 	</section>
 </main>
 
@@ -398,5 +412,16 @@
 	.primary-btn:disabled {
 		opacity: 0.65;
 		cursor: wait;
+	}
+
+	.blind-sync-pill {
+		margin-top: 12px;
+		padding: 7px 10px;
+		border-radius: 8px;
+		border: 1px solid var(--border-subtle);
+		background: var(--bg-surface);
+		color: var(--fg-secondary);
+		font-size: 0.78rem;
+		text-align: center;
 	}
 </style>

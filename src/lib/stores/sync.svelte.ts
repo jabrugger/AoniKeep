@@ -21,6 +21,11 @@ import type {
 	SyncSummary,
 } from '../sync/types.js';
 import {
+	blindSyncLockedVault,
+	type BlindSyncResult,
+} from '../sync/syncEngine.js';
+import type { VaultDb } from '../storage/vaultDb.js';
+import {
 	clearWebDavCredentials,
 	hasWebDavCredentials,
 	saveWebDavCredentials,
@@ -59,6 +64,8 @@ export class SyncManager {
 	connectedByContainer = $state<Record<string, boolean>>({});
 	sessionExpiredByContainer = $state<Record<string, boolean>>({});
 	providerByContainer = $state<Record<string, SyncProvider>>({});
+	stagedCountByContainer = $state<Record<string, number>>({});
+	blindSyncingByContainer = $state<Record<string, boolean>>({});
 	online = $state<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
 
 	private adapters = new Map<string, SyncAdapter>();
@@ -638,6 +645,112 @@ export class SyncManager {
 		} finally {
 			adapter.wipeCredentials();
 		}
+	}
+
+	/**
+	 * Performs a zero-knowledge blind download of new encrypted remote envelopes
+	 * into IndexedDB `sync_staging` even while the container is locked.
+	 * Uses a short-lived ephemeral adapter that is wiped immediately in `finally`,
+	 * never leaving credentials in RAM and never altering live records while locked.
+	 */
+	async blindSyncAtStartup(
+		containerId: string,
+		containerName: string,
+		dbOrVault: VaultDb | VaultStore,
+	): Promise<BlindSyncResult | null> {
+		if (!containerId) return null;
+		const cfg = this.getConfig(containerId, containerName);
+		if (this.providerByContainer[containerId] !== cfg.provider) {
+			this.providerByContainer = { ...this.providerByContainer, [containerId]: cfg.provider };
+		}
+		if (!cfg.autoSync || cfg.provider === 'none') return null;
+		if (cfg.provider !== 'local-folder' && !this.online) return null;
+		if (this.blindSyncingByContainer[containerId]) return null;
+
+		let ephemeralAdapter: SyncAdapter | null = null;
+		if (cfg.provider === 'local-folder') {
+			const folderPath = (cfg.localFolderPath ?? '').trim();
+			if (!folderPath || (!this.isDesktopMode() && !this.options.localBackend)) return null;
+			ephemeralAdapter = this.createLocalAdapter(folderPath, true);
+		} else if (cfg.provider === 'webdav') {
+			const url = (cfg.webdavUrl ?? '').trim();
+			const username = (cfg.webdavUsername ?? '').trim();
+			if (!url || !username || !this.isDesktopMode()) return null;
+			const hasCreds = await hasWebDavCredentials(containerId);
+			if (!hasCreds) return null;
+			ephemeralAdapter = this.createWebDavAdapter(
+				containerId,
+				{
+					url,
+					basePath: (cfg.webdavBasePath ?? `AoniKeep - ${containerName}`).trim(),
+					username,
+					password: null,
+				},
+				true,
+			);
+		} else if (cfg.provider === 'google-drive') {
+			if (!this.isDesktopMode()) return null;
+			const hasSession = await hasStoredGoogleDriveSession(containerId);
+			if (!hasSession) return null;
+			const gAdapter = new GoogleDriveAdapter(cfg.folderName, null, cfg.googleDriveSpace);
+			this.attachDesktopRefresher(gAdapter, containerId, containerName);
+			ephemeralAdapter = gAdapter;
+		} else {
+			return null;
+		}
+
+		this.blindSyncingByContainer = { ...this.blindSyncingByContainer, [containerId]: true };
+		try {
+			const result =
+				'blindSyncWithAdapter' in dbOrVault
+					? await dbOrVault.blindSyncWithAdapter(ephemeralAdapter, cfg.syncedFileEtags)
+					: await blindSyncLockedVault(dbOrVault, ephemeralAdapter, cfg.syncedFileEtags);
+			this.stagedCountByContainer = {
+				...this.stagedCountByContainer,
+				[containerId]: result.stagedTotal,
+			};
+			return result;
+		} catch (err) {
+			console.warn(`[AoniKeep] Sync ciego inicial omitido para ${containerName}:`, err);
+			return null;
+		} finally {
+			if (ephemeralAdapter instanceof GoogleDriveAdapter) {
+				ephemeralAdapter.setTokenRefresher(null);
+				ephemeralAdapter.setAccessToken(null, null);
+			} else if (ephemeralAdapter instanceof WebDavAdapter) {
+				ephemeralAdapter.wipeCredentials();
+			} else if (ephemeralAdapter instanceof LocalFolderAdapter) {
+				ephemeralAdapter.setConnected(false);
+			}
+			this.blindSyncingByContainer = { ...this.blindSyncingByContainer, [containerId]: false };
+		}
+	}
+
+	/**
+	 * Verifies and applies any encrypted remote envelopes staged while the container was locked.
+	 */
+	async applyStagedIfAny(
+		containerId: string,
+		containerName: string,
+		vault: VaultStore,
+	): Promise<SyncSummary | null> {
+		this.assertContainerUnlocked(containerId, vault);
+		const cfg = this.getConfig(containerId, containerName);
+		const result = await vault.applyStagedSync(cfg.syncedNodeRevs, cfg.syncedFileEtags);
+		if (!result) {
+			if (this.stagedCountByContainer[containerId]) {
+				this.stagedCountByContainer = { ...this.stagedCountByContainer, [containerId]: 0 };
+			}
+			return null;
+		}
+		this.updateConfig(containerId, containerName, {
+			lastSyncAt: result.summary.timestamp,
+			syncedNodeRevs: result.syncedNodeRevs,
+			syncedFileEtags: result.syncedFileEtags,
+		});
+		this.summaryByContainer = { ...this.summaryByContainer, [containerId]: result.summary };
+		this.stagedCountByContainer = { ...this.stagedCountByContainer, [containerId]: 0 };
+		return result.summary;
 	}
 
 	async syncNow(

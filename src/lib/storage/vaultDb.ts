@@ -6,6 +6,7 @@ import type {
 	NodeBody,
 	NodeMeta,
 	NodeRevision,
+	StagedRemoteFile,
 	StoredAttachmentRecord,
 	StoredCalendarItemRecord,
 	StoredNodeBodyRecord,
@@ -43,9 +44,13 @@ interface AoniKeepSchema extends DBSchema {
 		value: StoredCalendarItemRecord;
 		indexes: { 'by-dirty': number };
 	};
+	sync_staging: {
+		key: string;
+		value: StagedRemoteFile;
+	};
 }
 
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const VAULT_META_KEY = 'default';
 
 export class VaultDb {
@@ -76,6 +81,9 @@ export class VaultDb {
 				if (!db.objectStoreNames.contains('calendar_items')) {
 					const store = db.createObjectStore('calendar_items', { keyPath: 'id' });
 					store.createIndex('by-dirty', 'dirty');
+				}
+				if (!db.objectStoreNames.contains('sync_staging')) {
+					db.createObjectStore('sync_staging', { keyPath: 'path' });
 				}
 			},
 		});
@@ -513,10 +521,43 @@ export class VaultDb {
 		};
 	}
 
+	async putStagedRemoteFile(record: StagedRemoteFile): Promise<void> {
+		const db = await this.dbPromise;
+		await db.put('sync_staging', record);
+	}
+
+	async getAllStagedRemoteFiles(): Promise<StagedRemoteFile[]> {
+		const db = await this.dbPromise;
+		return db.getAll('sync_staging');
+	}
+
+	async deleteStagedRemoteFile(path: string): Promise<void> {
+		const db = await this.dbPromise;
+		await db.delete('sync_staging', path);
+	}
+
+	async clearStagedRemoteFiles(): Promise<void> {
+		const db = await this.dbPromise;
+		await db.clear('sync_staging');
+	}
+
+	async countStagedRemoteFiles(): Promise<number> {
+		const db = await this.dbPromise;
+		return db.count('sync_staging');
+	}
+
 	async clearAll(): Promise<void> {
 		const db = await this.dbPromise;
 		const tx = db.transaction(
-			['vault_meta', 'node_meta', 'node_body', 'attachments', 'node_revisions', 'calendar_items'],
+			[
+				'vault_meta',
+				'node_meta',
+				'node_body',
+				'attachments',
+				'node_revisions',
+				'calendar_items',
+				'sync_staging',
+			],
 			'readwrite',
 		);
 		await Promise.all([
@@ -526,6 +567,7 @@ export class VaultDb {
 			tx.objectStore('attachments').clear(),
 			tx.objectStore('node_revisions').clear(),
 			tx.objectStore('calendar_items').clear(),
+			tx.objectStore('sync_staging').clear(),
 			tx.done,
 		]);
 	}

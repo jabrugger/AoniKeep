@@ -27,7 +27,13 @@ import {
 } from '../storage/devicePinStorage.js';
 import { createAoniKeepBackupWithKey } from '../portability/aonikeepBackup.js';
 import { VaultDb } from '../storage/vaultDb.js';
-import { syncVault } from '../sync/syncEngine.js';
+import {
+	applyStagedSync as applyStagedSyncEngine,
+	blindSyncLockedVault,
+	syncVault,
+	type BlindSyncResult,
+	type SyncResult,
+} from '../sync/syncEngine.js';
 import type { SyncAdapter, SyncSummary } from '../sync/types.js';
 import {
 	canMoveNode,
@@ -1703,6 +1709,42 @@ export class VaultStore {
 		};
 		await this.trackWrite(this.db.saveCalendarItem(this.key, tombstone, true));
 		this.calendarItems = this.calendarItems.filter((c) => c.id !== id);
+	}
+
+	async blindSyncWithAdapter(
+		adapter: SyncAdapter,
+		prevSyncedEtags?: Record<string, string>,
+	): Promise<BlindSyncResult> {
+		return blindSyncLockedVault(this.db, adapter, prevSyncedEtags);
+	}
+
+	async getStagedSyncCount(): Promise<number> {
+		return this.db.countStagedRemoteFiles();
+	}
+
+	async applyStagedSync(
+		prevSyncedRevs: Record<string, number>,
+		prevSyncedEtags?: Record<string, string>,
+	): Promise<SyncResult | null> {
+		if (!this.key) return null;
+		const result = await applyStagedSyncEngine(this.db, this.key, prevSyncedRevs, prevSyncedEtags, {
+			onNodePulled: (pulledId) => {
+				this.bodyCache.delete(pulledId);
+				if (this.selectedNodeId === pulledId) {
+					void this.loadSelectedBody(pulledId);
+				}
+			},
+		});
+		if (
+			result &&
+			(result.summary.pulledNodes > 0 ||
+				result.summary.conflicts > 0 ||
+				result.summary.pulledBlobs > 0 ||
+				(result.summary.pulledCalendar ?? 0) > 0)
+		) {
+			await this.reloadFromDb();
+		}
+		return result;
 	}
 
 	async syncWithAdapter(

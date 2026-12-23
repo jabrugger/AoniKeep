@@ -33,6 +33,7 @@
 	} from '../lib/editor/outlineAndBacklinks.js';
 	import type { GlobalSearchHit } from '../lib/search/globalSearch.js';
 	import { autoBackupManager } from '../lib/stores/autoBackup.svelte.js';
+	import { VaultDb } from '../lib/storage/vaultDb.js';
 	import { containers } from '../lib/stores/containers.svelte.js';
 	import { reminderManager } from '../lib/stores/reminders.svelte.js';
 	import { syncManager } from '../lib/stores/sync.svelte.js';
@@ -65,6 +66,7 @@
 	let backlinks = $state<BacklinkHit[]>([]);
 	let openAddSecretSignal = $state(0);
 	let focusMode = $state(false);
+	const autoSyncedOnUnlock = new Set<string>();
 	let editorRef = $state<{
 		openFind: (
 			withReplace?: boolean,
@@ -132,12 +134,30 @@
 		const calendarItems = status === 'unlocked' ? vault?.calendarItems : null;
 		untrack(() => {
 			if (container && vault && status === 'unlocked' && calendarItems) {
-				void syncManager.restoreSession(container.id, container.name, vault);
+				if (!autoSyncedOnUnlock.has(container.id)) {
+					autoSyncedOnUnlock.add(container.id);
+					void (async () => {
+						await syncManager.applyStagedIfAny(container.id, container.name, vault).catch(() => {});
+						const restored = await syncManager.restoreSession(container.id, container.name, vault);
+						if (restored) {
+							const cfg = syncManager.getConfig(container.id, container.name);
+							const canSync =
+								syncManager.online || !syncManager.requiresNetwork(container.id, container.name);
+							if (cfg.autoSync && canSync) {
+								await flushPendingSave();
+								await syncManager.syncNow(container.id, container.name, vault).catch(() => {});
+							}
+						}
+					})();
+				} else {
+					void syncManager.restoreSession(container.id, container.name, vault);
+				}
 				reminderManager.syncContainerSchedule(container.id, calendarItems);
 				if ('__TAURI_INTERNALS__' in window) {
 					void autoBackupManager.runIfDue(container.id, container.name, vault);
 				}
 			} else if (container) {
+				autoSyncedOnUnlock.delete(container.id);
 				syncManager.suspendSession(container.id);
 				syncModalOpen = false;
 			}
@@ -173,7 +193,25 @@
 	onMount(() => {
 		theme.init();
 		updateStore.init();
-		void containers.init();
+		const runStartupBlindSync = async () => {
+			for (const entry of containers.containers) {
+				const existingStore = containers.getStore(entry.id);
+				if (existingStore) {
+					if (existingStore.status === 'unlocked') continue;
+					await syncManager.blindSyncAtStartup(entry.id, entry.name, existingStore);
+				} else {
+					const tempDb = new VaultDb(entry.dbName);
+					try {
+						await syncManager.blindSyncAtStartup(entry.id, entry.name, tempDb);
+					} finally {
+						await tempDb.close();
+					}
+				}
+			}
+		};
+		void containers.init().then(() => {
+			void runStartupBlindSync();
+		});
 
 		if ('serviceWorker' in navigator && !('__TAURI_INTERNALS__' in window)) {
 			navigator.serviceWorker.register('/sw.js').catch(() => {});
@@ -203,6 +241,7 @@
 		});
 
 		const cleanupLock = containers.onContainerLock((id) => {
+			autoSyncedOnUnlock.delete(id);
 			syncManager.suspendSession(id);
 			if (containers.activeId === id) {
 				syncModalOpen = false;
@@ -524,6 +563,12 @@
 				vault={activeVault}
 				containerName={activeContainer?.name ?? 'AoniKeep'}
 				containerIcon={activeContainer?.icon ?? '🌲'}
+				blindSyncing={activeContainer
+					? Boolean(syncManager.blindSyncingByContainer[activeContainer.id])
+					: false}
+				stagedCount={activeContainer
+					? (syncManager.stagedCountByContainer[activeContainer.id] ?? 0)
+					: 0}
 				pendingNotificationsCount={activeContainer
 					? reminderManager.getUnreadCountForContainer(activeContainer.id)
 					: 0} />

@@ -160,5 +160,12 @@ export interface StoredCalendarItemRecord {
 	deleted: boolean;
 }
 
+export interface StagedRemoteFile {
+	path: string;
+	rawJson: string;
+	etag?: string;
+	fetchedAt: number;
+}
+
 export type SortMode = 'manual' | 'alpha-asc' | 'alpha-desc';
 export type ThemeMode = 'system' | 'light' | 'dark';

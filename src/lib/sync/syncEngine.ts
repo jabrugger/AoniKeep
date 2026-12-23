@@ -125,17 +125,114 @@ export interface SyncVaultOptions {
 	onNodePulled?: (nodeId: string) => void;
 }
 
+export interface SyncResult {
+	summary: SyncSummary;
+	syncedNodeRevs: Record<string, number>;
+	syncedFileEtags: Record<string, string>;
+}
+
+export interface BlindSyncResult {
+	downloaded: number;
+	stagedTotal: number;
+	keyRotatedRemotely: boolean;
+	timestamp: number;
+}
+
+async function createConflictCopyInDb(
+	db: VaultDb,
+	key: CryptoKey,
+	timestamp: number,
+	loserMeta: NodeMeta,
+	loserBody: NodeBody | null,
+	suffixLabel: string,
+	rescueLocalAttachmentsFromNodeId?: string,
+	onCreated?: (id: string) => Promise<void>,
+): Promise<void> {
+	const conflictsRoot = await ensureConflictsRoot(db, key);
+	const conflictCopyId = globalThis.crypto.randomUUID();
+	const rescuedAttIdMap = new Map<string, string>();
+
+	// When rescuing a locally edited node whose original was purged remotely,
+	// re-attach its active local attachments to the conflict copy BEFORE purging originalId.
+	if (rescueLocalAttachmentsFromNodeId) {
+		const allRawAtts = await db.getAllRawAttachmentRecords();
+		for (const attRec of allRawAtts) {
+			if (!attRec.deleted && attRec.nodeId === rescueLocalAttachmentsFromNodeId) {
+				const newAttId = globalThis.crypto.randomUUID();
+				const dec = await db.getAttachment(key, attRec.id);
+				if (dec) {
+					const clonedMeta = { ...dec.meta, id: newAttId, nodeId: conflictCopyId };
+					await db.saveAttachment(key, clonedMeta, dec.bytes, true);
+					rescuedAttIdMap.set(attRec.id, newAttId);
+				}
+			}
+		}
+	}
+
+	let rescuedContent = loserBody?.content ?? '';
+	for (const [oldId, newId] of rescuedAttIdMap.entries()) {
+		rescuedContent = rescuedContent.replaceAll(
+			`aonikeep://attachment/${oldId}`,
+			`aonikeep://attachment/${newId}`,
+		);
+	}
+
+	let copyAttachmentIds: string[];
+	if (rescueLocalAttachmentsFromNodeId) {
+		const ordered: string[] = [];
+		const seen = new Set<string>();
+		for (const oldId of loserMeta.attachmentIds ?? []) {
+			const mapped = rescuedAttIdMap.get(oldId);
+			if (mapped && !seen.has(mapped)) {
+				ordered.push(mapped);
+				seen.add(mapped);
+			}
+		}
+		for (const mapped of rescuedAttIdMap.values()) {
+			if (!seen.has(mapped)) {
+				ordered.push(mapped);
+				seen.add(mapped);
+			}
+		}
+		copyAttachmentIds = ordered;
+	} else {
+		copyAttachmentIds = loserMeta.attachmentIds;
+	}
+
+	const conflictCopyMeta: NodeMeta = {
+		...loserMeta,
+		id: conflictCopyId,
+		parentId: conflictsRoot.id,
+		title: `${loserMeta.title || 'Sin título'} (${suffixLabel})`,
+		attachmentIds: copyAttachmentIds,
+		deletedAt: null,
+		updatedAt: timestamp,
+		rev: 1,
+	};
+	const conflictCopyBody: NodeBody = {
+		id: conflictCopyId,
+		content: rescuedContent,
+		updatedAt: timestamp,
+		rev: 1,
+	};
+
+	await Promise.all([
+		db.saveNodeMeta(key, conflictCopyMeta, true),
+		db.saveNodeBody(key, conflictCopyBody, true),
+	]);
+	if (onCreated) {
+		await onCreated(conflictsRoot.id);
+		await onCreated(conflictCopyId);
+	}
+}
+
 export async function syncVault(
 	db: VaultDb,
 	key: CryptoKey,
 	adapter: SyncAdapter,
 	prevSyncedRevs: Record<string, number>,
 	options?: SyncVaultOptions,
-): Promise<{
-	summary: SyncSummary;
-	syncedNodeRevs: Record<string, number>;
-	syncedFileEtags: Record<string, string>;
-}> {
+): Promise<SyncResult> {
 	if (!adapter.isConnected()) {
 		throw new Error('El servicio de sincronización no está conectado.');
 	}
@@ -454,80 +551,18 @@ export async function syncVault(
 		suffixLabel: string,
 		rescueLocalAttachmentsFromNodeId?: string,
 	): Promise<void> => {
-		const conflictsRoot = await ensureConflictsRoot(db, key);
-		const conflictCopyId = globalThis.crypto.randomUUID();
-		const rescuedAttIdMap = new Map<string, string>();
-
-		// When rescuing a locally edited node whose original was purged remotely,
-		// re-attach its active local attachments to the conflict copy BEFORE purging originalId.
-		if (rescueLocalAttachmentsFromNodeId) {
-			const allRawAtts = await db.getAllRawAttachmentRecords();
-			for (const attRec of allRawAtts) {
-				if (!attRec.deleted && attRec.nodeId === rescueLocalAttachmentsFromNodeId) {
-					const newAttId = globalThis.crypto.randomUUID();
-					const dec = await db.getAttachment(key, attRec.id);
-					if (dec) {
-						const clonedMeta = { ...dec.meta, id: newAttId, nodeId: conflictCopyId };
-						await db.saveAttachment(key, clonedMeta, dec.bytes, true);
-						rescuedAttIdMap.set(attRec.id, newAttId);
-					}
-				}
-			}
-		}
-
-		let rescuedContent = loserBody?.content ?? '';
-		for (const [oldId, newId] of rescuedAttIdMap.entries()) {
-			rescuedContent = rescuedContent.replaceAll(
-				`aonikeep://attachment/${oldId}`,
-				`aonikeep://attachment/${newId}`,
-			);
-		}
-
-		let copyAttachmentIds: string[];
-		if (rescueLocalAttachmentsFromNodeId) {
-			const ordered: string[] = [];
-			const seen = new Set<string>();
-			for (const oldId of loserMeta.attachmentIds ?? []) {
-				const mapped = rescuedAttIdMap.get(oldId);
-				if (mapped && !seen.has(mapped)) {
-					ordered.push(mapped);
-					seen.add(mapped);
-				}
-			}
-			for (const mapped of rescuedAttIdMap.values()) {
-				if (!seen.has(mapped)) {
-					ordered.push(mapped);
-					seen.add(mapped);
-				}
-			}
-			copyAttachmentIds = ordered;
-		} else {
-			copyAttachmentIds = loserMeta.attachmentIds;
-		}
-
-		const conflictCopyMeta: NodeMeta = {
-			...loserMeta,
-			id: conflictCopyId,
-			parentId: conflictsRoot.id,
-			title: `${loserMeta.title || 'Sin título'} (${suffixLabel})`,
-			attachmentIds: copyAttachmentIds,
-			deletedAt: null,
-			updatedAt: summary.timestamp,
-			rev: 1,
-		};
-		const conflictCopyBody: NodeBody = {
-			id: conflictCopyId,
-			content: rescuedContent,
-			updatedAt: summary.timestamp,
-			rev: 1,
-		};
-
-		await Promise.all([
-			db.saveNodeMeta(key, conflictCopyMeta, true),
-			db.saveNodeBody(key, conflictCopyBody, true),
-		]);
-		await pushLocalNode(conflictsRoot.id);
-		await pushLocalNode(conflictCopyId);
+		await createConflictCopyInDb(
+			db,
+			key,
+			summary.timestamp,
+			loserMeta,
+			loserBody,
+			suffixLabel,
+			rescueLocalAttachmentsFromNodeId,
+			async (createdId) => {
+				await pushLocalNode(createdId);
+			},
+		);
 	};
 
 	// 4. Reconcile every node
@@ -980,6 +1015,431 @@ export async function syncVault(
 	// Do NOT blindly overwrite syncedFileEtags via a trailing listFiles() call:
 	// another device could have modified a different file concurrently, and recording
 	// its new ETag without downloading it would cause us to skip that change forever.
+
+	return { summary, syncedNodeRevs, syncedFileEtags };
+}
+
+/**
+ * Downloads new or modified encrypted remote envelopes into IndexedDB `sync_staging`
+ * WITHOUT needing the vault's master CryptoKey (safe while locked).
+ * Never touches live records or executes remote purge/delete flags until unlocked and verified.
+ */
+export async function blindSyncLockedVault(
+	db: VaultDb,
+	adapter: SyncAdapter,
+	prevSyncedEtags?: Record<string, string>,
+): Promise<BlindSyncResult> {
+	const timestamp = Date.now();
+	const localVaultMeta = await db.getVaultMeta();
+	if (!localVaultMeta || !adapter.isConnected()) {
+		return {
+			downloaded: 0,
+			stagedTotal: await db.countStagedRemoteFiles(),
+			keyRotatedRemotely: false,
+			timestamp,
+		};
+	}
+	assertVaultFormatCompatible(localVaultMeta);
+
+	let downloaded = 0;
+
+	const remoteVaultRaw = await adapter.getText(VAULT_META_PATH);
+	if (remoteVaultRaw) {
+		const remoteVault = JSON.parse(remoteVaultRaw) as VaultMeta;
+		assertVaultFormatCompatible(remoteVault);
+		if (remoteVault.vaultId !== localVaultMeta.vaultId) {
+			throw new Error(
+				'La carpeta remota pertenece a otro contenedor (vaultId distinto). Usá una carpeta separada por contenedor.',
+			);
+		}
+		const localKeyGen = localVaultMeta.keyGeneration ?? 1;
+		const remoteKeyGen = remoteVault.keyGeneration ?? 1;
+		if (remoteKeyGen > localKeyGen) {
+			await db.putStagedRemoteFile({
+				path: VAULT_META_PATH,
+				rawJson: remoteVaultRaw,
+				fetchedAt: timestamp,
+			});
+			return {
+				downloaded: 1,
+				stagedTotal: await db.countStagedRemoteFiles(),
+				keyRotatedRemotely: true,
+				timestamp,
+			};
+		}
+	}
+
+	const existingStaged = await db.getAllStagedRemoteFiles();
+	const stagedByPath = new Map(existingStaged.map((s) => [s.path, s]));
+
+	const remoteFiles = await adapter.listFiles();
+	for (const remoteFile of remoteFiles) {
+		const path = remoteFile.path;
+		const isSyncableEnvelope =
+			(path.startsWith(NODE_PREFIX) && path.endsWith(NODE_SUFFIX)) ||
+			(path.startsWith(BLOB_PREFIX) && path.endsWith(BLOB_SUFFIX)) ||
+			(path.startsWith(CALENDAR_PREFIX) && path.endsWith(CALENDAR_SUFFIX));
+		if (!isSyncableEnvelope) continue;
+
+		if (
+			remoteFile.etag &&
+			(prevSyncedEtags?.[path] === remoteFile.etag || stagedByPath.get(path)?.etag === remoteFile.etag)
+		) {
+			continue;
+		}
+
+		const rawJson = await adapter.getText(path);
+		if (!rawJson) continue;
+		await db.putStagedRemoteFile({
+			path,
+			rawJson,
+			etag: remoteFile.etag,
+			fetchedAt: timestamp,
+		});
+		downloaded++;
+	}
+
+	return {
+		downloaded,
+		stagedTotal: await db.countStagedRemoteFiles(),
+		keyRotatedRemotely: false,
+		timestamp,
+	};
+}
+
+/**
+ * Verifies and reconciles encrypted bundles previously downloaded by `blindSyncLockedVault`
+ * once the vault is unlocked with its CryptoKey (works even if currently offline).
+ */
+export async function applyStagedSync(
+	db: VaultDb,
+	key: CryptoKey,
+	prevSyncedRevs: Record<string, number>,
+	prevSyncedEtags?: Record<string, string>,
+	options?: { onNodePulled?: (nodeId: string) => void },
+): Promise<SyncResult | null> {
+	const staged = await db.getAllStagedRemoteFiles();
+	if (staged.length === 0) return null;
+
+	const localVaultMeta = await db.getVaultMeta();
+	if (!localVaultMeta) {
+		await db.clearStagedRemoteFiles();
+		return null;
+	}
+
+	// Check staged vault.meta.json for remote key rotation first
+	const stagedMeta = staged.find((s) => s.path === VAULT_META_PATH);
+	if (stagedMeta) {
+		try {
+			const remoteVault = JSON.parse(stagedMeta.rawJson) as VaultMeta;
+			const localKeyGen = localVaultMeta.keyGeneration ?? 1;
+			const remoteKeyGen = remoteVault.keyGeneration ?? 1;
+			if (remoteKeyGen > localKeyGen) {
+				await db.clearStagedRemoteFiles();
+				throw new VaultKeyRotatedRemotelyError(remoteKeyGen, localKeyGen);
+			}
+		} catch (err) {
+			if (err instanceof VaultKeyRotatedRemotelyError) throw err;
+		}
+		await db.deleteStagedRemoteFile(VAULT_META_PATH);
+	}
+
+	const syncedNodeRevs: Record<string, number> = { ...prevSyncedRevs };
+	const syncedFileEtags: Record<string, string> = { ...(prevSyncedEtags ?? {}) };
+	const summary: SyncSummary = {
+		pushedNodes: 0,
+		pulledNodes: 0,
+		conflicts: 0,
+		pushedBlobs: 0,
+		pulledBlobs: 0,
+		timestamp: Date.now(),
+	};
+
+	const stagedNodes = staged.filter((s) => s.path.startsWith(NODE_PREFIX) && s.path.endsWith(NODE_SUFFIX));
+	const stagedBlobs = staged.filter((s) => s.path.startsWith(BLOB_PREFIX) && s.path.endsWith(BLOB_SUFFIX));
+	const stagedCal = staged.filter((s) => s.path.startsWith(CALENDAR_PREFIX) && s.path.endsWith(CALENDAR_SUFFIX));
+
+	// 1. Apply staged nodes (with strict AES-256-GCM integrity verification!)
+	for (const rec of stagedNodes) {
+		const id = parseIdFromPath(rec.path, NODE_PREFIX, NODE_SUFFIX);
+		if (!id) {
+			await db.deleteStagedRemoteFile(rec.path);
+			continue;
+		}
+
+		let bundle: RemoteNodeBundle;
+		try {
+			bundle = await parseAndVerifyRemoteBundle(key, id, rec.rawJson);
+		} catch (err) {
+			console.warn(`[AoniKeep] Sobres en staging rechazado por integridad inválida (${id}):`, err);
+			await db.deleteStagedRemoteFile(rec.path);
+			continue;
+		}
+
+		const localMetaRec = await db.getRawNodeMetaRecord(id);
+		const localBodyRec =
+			localMetaRec && !localMetaRec.purged ? await db.getRawNodeBodyRecord(id) : undefined;
+		const localDirty = Boolean(localMetaRec?.dirty || localBodyRec?.dirty);
+		const lastSyncedRev = syncedNodeRevs[id] ?? 0;
+
+		if (!localMetaRec) {
+			if (!bundle.purged) {
+				await db.putRawNodeMetaRecord({
+					id: bundle.id,
+					envelope: bundle.metaEnvelope,
+					updatedAt: bundle.updatedAt,
+					dirty: false,
+					deleted: bundle.deleted,
+					purged: false,
+				});
+				if (bundle.bodyEnvelope) {
+					await db.putRawNodeBodyRecord({
+						id: bundle.id,
+						envelope: bundle.bodyEnvelope,
+						updatedAt: bundle.updatedAt,
+						dirty: false,
+					});
+				}
+				summary.pulledNodes++;
+				options?.onNodePulled?.(bundle.id);
+			}
+			syncedNodeRevs[bundle.id] = bundle.rev;
+			if (rec.etag) syncedFileEtags[rec.path] = rec.etag;
+			await db.deleteStagedRemoteFile(rec.path);
+			continue;
+		}
+
+		if (localMetaRec.purged) {
+			if (bundle.purged && rec.etag) {
+				syncedFileEtags[rec.path] = rec.etag;
+			}
+			await db.deleteStagedRemoteFile(rec.path);
+			continue;
+		}
+
+		if (!localDirty) {
+			if (bundle.purged) {
+				await db.putRawNodeMetaRecord({
+					id: bundle.id,
+					envelope: bundle.metaEnvelope,
+					updatedAt: bundle.updatedAt,
+					dirty: false,
+					deleted: true,
+					purged: true,
+				});
+				await db.purgeNodePermanently(bundle.id, false);
+			} else {
+				await db.putRawNodeMetaRecord({
+					id: bundle.id,
+					envelope: bundle.metaEnvelope,
+					updatedAt: bundle.updatedAt,
+					dirty: false,
+					deleted: bundle.deleted,
+					purged: false,
+				});
+				if (bundle.bodyEnvelope) {
+					await db.putRawNodeBodyRecord({
+						id: bundle.id,
+						envelope: bundle.bodyEnvelope,
+						updatedAt: bundle.updatedAt,
+						dirty: false,
+					});
+				}
+			}
+			syncedNodeRevs[bundle.id] = bundle.rev;
+			if (rec.etag) syncedFileEtags[rec.path] = rec.etag;
+			summary.pulledNodes++;
+			options?.onNodePulled?.(bundle.id);
+			await db.deleteStagedRemoteFile(rec.path);
+			continue;
+		}
+
+		// Local node IS dirty
+		if (bundle.rev === lastSyncedRev) {
+			// Remote didn't change relative to our base; leave local dirty for the next online push.
+			if (rec.etag) syncedFileEtags[rec.path] = rec.etag;
+			await db.deleteStagedRemoteFile(rec.path);
+			continue;
+		}
+
+		if (bundle.purged) {
+			summary.conflicts++;
+			const localMetaObj = await decryptJson<NodeMeta>(key, localMetaRec.envelope);
+			const localBodyObj = localBodyRec
+				? await decryptJson<NodeBody>(key, localBodyRec.envelope)
+				: null;
+			await createConflictCopyInDb(
+				db,
+				key,
+				summary.timestamp,
+				localMetaObj,
+				localBodyObj,
+				'Editada tras eliminación',
+				bundle.id,
+			);
+			await db.putRawNodeMetaRecord({
+				id: bundle.id,
+				envelope: bundle.metaEnvelope,
+				updatedAt: bundle.updatedAt,
+				dirty: false,
+				deleted: true,
+				purged: true,
+			});
+			await db.purgeNodePermanently(bundle.id, false);
+			syncedNodeRevs[bundle.id] = bundle.rev;
+			if (rec.etag) syncedFileEtags[rec.path] = rec.etag;
+			summary.pulledNodes++;
+			options?.onNodePulled?.(bundle.id);
+			await db.deleteStagedRemoteFile(rec.path);
+			continue;
+		}
+
+		// Both local and remote changed -> LWW winner, loser preserved in Conflictos
+		summary.conflicts++;
+		const localUpdatedAt = Math.max(localMetaRec.updatedAt, localBodyRec?.updatedAt ?? 0);
+		const localWins = localUpdatedAt >= bundle.updatedAt;
+		const conflictDate = new Date(summary.timestamp).toLocaleString();
+		const loserMeta = localWins
+			? await decryptJson<NodeMeta>(key, bundle.metaEnvelope)
+			: await decryptJson<NodeMeta>(key, localMetaRec.envelope);
+		const loserBody = localWins
+			? bundle.bodyEnvelope
+				? await decryptJson<NodeBody>(key, bundle.bodyEnvelope)
+				: null
+			: localBodyRec
+				? await decryptJson<NodeBody>(key, localBodyRec.envelope)
+				: null;
+		await createConflictCopyInDb(
+			db,
+			key,
+			summary.timestamp,
+			loserMeta,
+			loserBody,
+			`Conflicto ${conflictDate}`,
+		);
+		if (!localWins) {
+			await db.putRawNodeMetaRecord({
+				id: bundle.id,
+				envelope: bundle.metaEnvelope,
+				updatedAt: bundle.updatedAt,
+				dirty: false,
+				deleted: bundle.deleted,
+				purged: false,
+			});
+			if (bundle.bodyEnvelope) {
+				await db.putRawNodeBodyRecord({
+					id: bundle.id,
+					envelope: bundle.bodyEnvelope,
+					updatedAt: bundle.updatedAt,
+					dirty: false,
+				});
+			}
+			syncedNodeRevs[bundle.id] = bundle.rev;
+			if (rec.etag) syncedFileEtags[rec.path] = rec.etag;
+			summary.pulledNodes++;
+			options?.onNodePulled?.(bundle.id);
+		}
+		await db.deleteStagedRemoteFile(rec.path);
+	}
+
+	// 2. Apply staged attachment blobs
+	for (const rec of stagedBlobs) {
+		const id = parseIdFromPath(rec.path, BLOB_PREFIX, BLOB_SUFFIX);
+		if (!id) {
+			await db.deleteStagedRemoteFile(rec.path);
+			continue;
+		}
+		try {
+			const bundle = JSON.parse(rec.rawJson) as RemoteAttachmentBundle;
+			const localRec = await db.getRawAttachmentRecord(id);
+			if (bundle.deleted) {
+				if (localRec && !localRec.dirty) {
+					await db.putRawAttachmentRecord({
+						...localRec,
+						deleted: true,
+						updatedAt: bundle.updatedAt,
+						ciphertext: new ArrayBuffer(0),
+						iv: '',
+						dirty: false,
+					});
+					summary.pulledBlobs++;
+				}
+				if (rec.etag) syncedFileEtags[rec.path] = rec.etag;
+			} else if (!localRec || !localRec.dirty) {
+				const bytes = base64ToBytes(bundle.ct);
+				const buf = new ArrayBuffer(bytes.byteLength);
+				new Uint8Array(buf).set(bytes);
+				await db.putRawAttachmentRecord({
+					id: bundle.id,
+					nodeId: bundle.nodeId,
+					metaEnvelope: bundle.metaEnvelope,
+					iv: bundle.iv,
+					ciphertext: buf,
+					updatedAt: bundle.updatedAt,
+					dirty: false,
+					deleted: false,
+				});
+				if (rec.etag) syncedFileEtags[rec.path] = rec.etag;
+				summary.pulledBlobs++;
+			}
+		} catch (err) {
+			console.warn(`[AoniKeep] Adjunto en staging omitido (${id}):`, err);
+		}
+		await db.deleteStagedRemoteFile(rec.path);
+	}
+
+	// 3. Apply staged calendar items (with integrity check!)
+	let pulledCalendar = 0;
+	const localCalMap = new Map((await db.getAllRawCalendarRecords()).map((r) => [r.id, r]));
+	for (const rec of stagedCal) {
+		const id = parseIdFromPath(rec.path, CALENDAR_PREFIX, CALENDAR_SUFFIX);
+		if (!id) {
+			await db.deleteStagedRemoteFile(rec.path);
+			continue;
+		}
+		try {
+			const remoteBundle = JSON.parse(rec.rawJson) as RemoteCalendarBundle;
+			const remoteItem = await decryptJson<CalendarItem>(key, remoteBundle.envelope);
+			if (remoteItem.id !== id || remoteItem.rev !== remoteBundle.rev) {
+				console.warn(`[AoniKeep] Evento de calendario en staging rechazado (${id}).`);
+				await db.deleteStagedRemoteFile(rec.path);
+				continue;
+			}
+			const localRec = localCalMap.get(id);
+			if (!localRec) {
+				await db.putRawCalendarRecord({
+					id,
+					envelope: remoteBundle.envelope,
+					updatedAt: remoteItem.updatedAt,
+					dirty: false,
+					deleted: remoteItem.deletedAt !== null,
+				});
+				if (rec.etag) syncedFileEtags[rec.path] = rec.etag;
+				pulledCalendar++;
+			} else {
+				const localItem = await decryptJson<CalendarItem>(key, localRec.envelope);
+				const remoteWins =
+					!localRec.dirty ||
+					remoteItem.rev > localItem.rev ||
+					(remoteItem.rev === localItem.rev && remoteItem.updatedAt > localItem.updatedAt);
+				if (remoteWins) {
+					await db.putRawCalendarRecord({
+						id,
+						envelope: remoteBundle.envelope,
+						updatedAt: remoteItem.updatedAt,
+						dirty: false,
+						deleted: remoteItem.deletedAt !== null,
+					});
+					if (rec.etag) syncedFileEtags[rec.path] = rec.etag;
+					pulledCalendar++;
+				}
+			}
+		} catch (err) {
+			console.warn(`[AoniKeep] Evento de calendario en staging omitido (${id}):`, err);
+		}
+		await db.deleteStagedRemoteFile(rec.path);
+	}
+	if (pulledCalendar > 0) summary.pulledCalendar = pulledCalendar;
 
 	return { summary, syncedNodeRevs, syncedFileEtags };
 }
