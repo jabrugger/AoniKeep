@@ -331,6 +331,16 @@ export async function syncVault(
 		throw new Error('El servicio de sincronización no está conectado.');
 	}
 
+	const syncStartedAt = Date.now();
+	const clearStagedUpTo = async (cutoffMs: number): Promise<void> => {
+		const staged = await db.getAllStagedRemoteFiles();
+		for (const item of staged) {
+			if (item.fetchedAt <= cutoffMs) {
+				await db.deleteStagedRemoteFile(item.path);
+			}
+		}
+	};
+
 	const localVaultMeta = await db.getVaultMeta();
 	if (!localVaultMeta) {
 		throw new Error('No hay bóveda inicializada en este contenedor.');
@@ -517,6 +527,7 @@ export async function syncVault(
 				protectedPinHash: null,
 			};
 			await adapter.putText(VAULT_META_PATH, JSON.stringify(rotatedRemoteMeta));
+			await clearStagedUpTo(syncStartedAt);
 			return { summary, syncedNodeRevs, syncedNodeWriteIds, syncedFileEtags: rotatedEtags };
 		}
 
@@ -1350,6 +1361,7 @@ export async function syncVault(
 	// another device could have modified a different file concurrently, and recording
 	// its new ETag without downloading it would cause us to skip that change forever.
 
+	await clearStagedUpTo(syncStartedAt);
 	return { summary, syncedNodeRevs, syncedNodeWriteIds, syncedFileEtags };
 }
 
@@ -1452,7 +1464,10 @@ export async function applyStagedSync(
 	key: CryptoKey,
 	prevSyncedRevs: Record<string, number>,
 	prevSyncedEtags?: Record<string, string>,
-	options?: { onNodePulled?: (nodeId: string) => void },
+	options?: {
+		onNodePulled?: (nodeId: string) => void;
+		prevSyncedWriteIds?: Record<string, string>;
+	},
 ): Promise<SyncResult | null> {
 	const staged = await db.getAllStagedRemoteFiles();
 	if (staged.length === 0) return null;
@@ -1481,6 +1496,7 @@ export async function applyStagedSync(
 	}
 
 	const syncedNodeRevs: Record<string, number> = { ...prevSyncedRevs };
+	const syncedNodeWriteIds: Record<string, string> = { ...(options?.prevSyncedWriteIds ?? {}) };
 	const syncedFileEtags: Record<string, string> = { ...(prevSyncedEtags ?? {}) };
 	const summary: SyncSummary = {
 		pushedNodes: 0,
@@ -1517,6 +1533,20 @@ export async function applyStagedSync(
 			localMetaRec && !localMetaRec.purged ? await db.getRawNodeBodyRecord(id) : undefined;
 		const localDirty = Boolean(localMetaRec?.dirty || localBodyRec?.dirty);
 		const lastSyncedRev = syncedNodeRevs[id] ?? 0;
+		const lastSyncedWriteId = syncedNodeWriteIds[id];
+		const writeIdDiffers = Boolean(
+			bundle.writeId && lastSyncedWriteId && bundle.writeId !== lastSyncedWriteId,
+		);
+
+		// Reject stale staging snapshots that are older than or already reflected in our sync baseline
+		if (
+			bundle.rev < lastSyncedRev ||
+			(rec.etag && syncedFileEtags[rec.path] === rec.etag) ||
+			(bundle.writeId && lastSyncedWriteId && bundle.writeId === lastSyncedWriteId)
+		) {
+			await db.deleteStagedRemoteFile(rec.path);
+			continue;
+		}
 
 		if (!localMetaRec) {
 			if (!bundle.purged) {
@@ -1540,6 +1570,7 @@ export async function applyStagedSync(
 				options?.onNodePulled?.(bundle.id);
 			}
 			syncedNodeRevs[bundle.id] = bundle.rev;
+			if (bundle.writeId) syncedNodeWriteIds[bundle.id] = bundle.writeId;
 			if (rec.etag) syncedFileEtags[rec.path] = rec.etag;
 			await db.deleteStagedRemoteFile(rec.path);
 			continue;
@@ -1554,6 +1585,19 @@ export async function applyStagedSync(
 		}
 
 		if (!localDirty) {
+			if (bundle.rev === lastSyncedRev && !writeIdDiffers) {
+				await db.deleteStagedRemoteFile(rec.path);
+				continue;
+			}
+			const localMetaObj = await decryptJson<NodeMeta>(key, localMetaRec.envelope);
+			const localBodyObj = localBodyRec
+				? await decryptJson<NodeBody>(key, localBodyRec.envelope)
+				: null;
+			const localEffectiveRev = Math.max(localMetaObj.rev, localBodyObj?.rev ?? 0);
+			if (bundle.rev < localEffectiveRev) {
+				await db.deleteStagedRemoteFile(rec.path);
+				continue;
+			}
 			if (bundle.purged) {
 				await db.putRawNodeMetaRecord({
 					id: bundle.id,
@@ -1583,6 +1627,7 @@ export async function applyStagedSync(
 				}
 			}
 			syncedNodeRevs[bundle.id] = bundle.rev;
+			if (bundle.writeId) syncedNodeWriteIds[bundle.id] = bundle.writeId;
 			if (rec.etag) syncedFileEtags[rec.path] = rec.etag;
 			summary.pulledNodes++;
 			options?.onNodePulled?.(bundle.id);
@@ -1591,7 +1636,7 @@ export async function applyStagedSync(
 		}
 
 		// Local node IS dirty
-		if (bundle.rev === lastSyncedRev) {
+		if (bundle.rev === lastSyncedRev && !writeIdDiffers) {
 			// Remote didn't change relative to our base; leave local dirty for the next online push.
 			if (rec.etag) syncedFileEtags[rec.path] = rec.etag;
 			await db.deleteStagedRemoteFile(rec.path);
@@ -1623,6 +1668,7 @@ export async function applyStagedSync(
 			});
 			await db.purgeNodePermanently(bundle.id, false);
 			syncedNodeRevs[bundle.id] = bundle.rev;
+			if (bundle.writeId) syncedNodeWriteIds[bundle.id] = bundle.writeId;
 			if (rec.etag) syncedFileEtags[rec.path] = rec.etag;
 			summary.pulledNodes++;
 			options?.onNodePulled?.(bundle.id);
@@ -1671,9 +1717,15 @@ export async function applyStagedSync(
 				});
 			}
 			syncedNodeRevs[bundle.id] = bundle.rev;
+			if (bundle.writeId) syncedNodeWriteIds[bundle.id] = bundle.writeId;
 			if (rec.etag) syncedFileEtags[rec.path] = rec.etag;
 			summary.pulledNodes++;
 			options?.onNodePulled?.(bundle.id);
+		} else {
+			// Record the staged remote version as our new base so the next live sync pushes cleanly without duplicating the conflict copy!
+			syncedNodeRevs[bundle.id] = bundle.rev;
+			if (bundle.writeId) syncedNodeWriteIds[bundle.id] = bundle.writeId;
+			if (rec.etag) syncedFileEtags[rec.path] = rec.etag;
 		}
 		await db.deleteStagedRemoteFile(rec.path);
 	}
@@ -1685,9 +1737,17 @@ export async function applyStagedSync(
 			await db.deleteStagedRemoteFile(rec.path);
 			continue;
 		}
+		if (rec.etag && syncedFileEtags[rec.path] === rec.etag) {
+			await db.deleteStagedRemoteFile(rec.path);
+			continue;
+		}
 		try {
 			const bundle = JSON.parse(rec.rawJson) as RemoteAttachmentBundle;
 			const localRec = await db.getRawAttachmentRecord(id);
+			if (localRec && bundle.updatedAt < localRec.updatedAt) {
+				await db.deleteStagedRemoteFile(rec.path);
+				continue;
+			}
 			if (bundle.deleted) {
 				if (localRec && !localRec.dirty) {
 					await db.putRawAttachmentRecord({
@@ -1733,6 +1793,10 @@ export async function applyStagedSync(
 			await db.deleteStagedRemoteFile(rec.path);
 			continue;
 		}
+		if (rec.etag && syncedFileEtags[rec.path] === rec.etag) {
+			await db.deleteStagedRemoteFile(rec.path);
+			continue;
+		}
 		try {
 			const remoteBundle = JSON.parse(rec.rawJson) as RemoteCalendarBundle;
 			const remoteItem = await decryptJson<CalendarItem>(key, remoteBundle.envelope);
@@ -1754,8 +1818,15 @@ export async function applyStagedSync(
 				pulledCalendar++;
 			} else {
 				const localItem = await decryptJson<CalendarItem>(key, localRec.envelope);
+				if (remoteItem.rev < localItem.rev) {
+					await db.deleteStagedRemoteFile(rec.path);
+					continue;
+				}
 				const remoteWins =
-					!localRec.dirty ||
+					(!localRec.dirty && remoteItem.rev > localItem.rev) ||
+					(!localRec.dirty &&
+						remoteItem.rev === localItem.rev &&
+						remoteItem.updatedAt > localItem.updatedAt) ||
 					remoteItem.rev > localItem.rev ||
 					(remoteItem.rev === localItem.rev && remoteItem.updatedAt > localItem.updatedAt);
 				if (remoteWins) {
@@ -1777,5 +1848,5 @@ export async function applyStagedSync(
 	}
 	if (pulledCalendar > 0) summary.pulledCalendar = pulledCalendar;
 
-	return { summary, syncedNodeRevs, syncedNodeWriteIds: {}, syncedFileEtags };
+	return { summary, syncedNodeRevs, syncedNodeWriteIds, syncedFileEtags };
 }

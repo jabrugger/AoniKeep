@@ -1942,9 +1942,11 @@ export class VaultStore {
 	async applyStagedSync(
 		prevSyncedRevs: Record<string, number>,
 		prevSyncedEtags?: Record<string, string>,
+		prevSyncedWriteIds?: Record<string, string>,
 	): Promise<SyncResult | null> {
 		if (!this.key) return null;
 		const result = await applyStagedSyncEngine(this.db, this.key, prevSyncedRevs, prevSyncedEtags, {
+			prevSyncedWriteIds,
 			onNodePulled: (pulledId) => {
 				this.bodyCache.delete(pulledId);
 				if (this.selectedNodeId === pulledId) {

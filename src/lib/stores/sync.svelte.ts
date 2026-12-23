@@ -779,7 +779,11 @@ export class SyncManager {
 		const cfg = this.getConfig(containerId, containerName);
 		let result;
 		try {
-			result = await vault.applyStagedSync(cfg.syncedNodeRevs, cfg.syncedFileEtags);
+			result = await vault.applyStagedSync(
+				cfg.syncedNodeRevs,
+				cfg.syncedFileEtags,
+				cfg.syncedNodeWriteIds,
+			);
 		} catch (err) {
 			if (err instanceof VaultKeyRotatedRemotelyError) {
 				this.keyRotationRequiredByContainer = {
@@ -803,6 +807,7 @@ export class SyncManager {
 		this.updateConfig(containerId, containerName, {
 			lastSyncAt: result.summary.timestamp,
 			syncedNodeRevs: result.syncedNodeRevs,
+			syncedNodeWriteIds: result.syncedNodeWriteIds,
 			syncedFileEtags: result.syncedFileEtags,
 		});
 		this.summaryByContainer = { ...this.summaryByContainer, [containerId]: result.summary };

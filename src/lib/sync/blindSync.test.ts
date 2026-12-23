@@ -281,4 +281,135 @@ describe('Blind startup sync & encrypted staging', () => {
 		expect(sync.stagedCountByContainer['c-b']).toBe(0);
 		expect(vaultB.nodes.some((n) => n.title === 'Desde carpeta local')).toBe(true);
 	});
+
+	it('Bug 4a: localWins staged conflict creates EXACTLY 1 conflict copy after subsequent live sync', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`b4a-a-${crypto.randomUUID()}`);
+		const vaultA = new VaultStore(dbA);
+		await vaultA.createVault('conflict-pass-123');
+		const note = await vaultA.createNode(null, 'Nota compartida');
+		await vaultA.saveNodeContent(note.id, 'Versión inicial');
+		const aInit = await vaultA.syncWithAdapter(remote, {});
+
+		const remoteMetaRaw = await remote.getText('vault.meta.json');
+		const dbB = new VaultDb(`b4a-b-${crypto.randomUUID()}`);
+		const vaultB = new VaultStore(dbB);
+		await vaultB.importRemoteVaultMeta(JSON.parse(remoteMetaRaw!));
+		await vaultB.unlock('conflict-pass-123');
+		const bInit = await vaultB.syncWithAdapter(remote, {});
+
+		// A edits FIRST and pushes (rev=2)
+		await new Promise((r) => setTimeout(r, 15));
+		await vaultA.saveNodeContent(note.id, 'Edición anterior en A');
+		await vaultA.waitForPendingWrites();
+		const aAfter = await vaultA.syncWithAdapter(remote, aInit.syncedNodeRevs, aInit.syncedFileEtags, {
+			prevSyncedWriteIds: aInit.syncedNodeWriteIds,
+		});
+
+		// B edits LATER (so B WINS LWW!), locks, runs blind sync, unlocks, applies staging, then syncs live!
+		await new Promise((r) => setTimeout(r, 25));
+		await vaultB.saveNodeContent(note.id, 'Edición más nueva en B');
+		await vaultB.waitForPendingWrites();
+		vaultB.lock();
+
+		const blindRes = await blindSyncLockedVault(dbB, remote, bInit.syncedFileEtags);
+		expect(blindRes.downloaded).toBe(1);
+
+		await vaultB.unlock('conflict-pass-123');
+		const applied = await vaultB.applyStagedSync(bInit.syncedNodeRevs, bInit.syncedFileEtags);
+		expect(applied?.summary.conflicts).toBe(1);
+
+		const bAfter = await vaultB.syncWithAdapter(
+			remote,
+			applied!.syncedNodeRevs,
+			applied!.syncedFileEtags,
+			{ prevSyncedWriteIds: applied!.syncedNodeWriteIds },
+		);
+		expect(bAfter.summary.conflicts).toBe(0);
+
+		const bConflictCopies = vaultB.nodes.filter((n) => n.title.includes('(Conflicto'));
+		expect(bConflictCopies).toHaveLength(1);
+		expect(await vaultB.getNodeBodyText(note.id)).toBe('Edición más nueva en B');
+		expect(await vaultB.getNodeBodyText(bConflictCopies[0].id)).toBe('Edición anterior en A');
+
+		// A syncs and receives B's winning edit + EXACTLY 1 conflict copy
+		await vaultA.syncWithAdapter(remote, aAfter.syncedNodeRevs, aAfter.syncedFileEtags, {
+			prevSyncedWriteIds: aAfter.syncedNodeWriteIds,
+		});
+		const aConflictCopies = vaultA.nodes.filter((n) => n.title.includes('(Conflicto'));
+		expect(aConflictCopies).toHaveLength(1);
+		expect(await vaultA.getNodeBodyText(note.id)).toBe('Edición más nueva en B');
+		expect(await vaultA.getNodeBodyText(aConflictCopies[0].id)).toBe('Edición anterior en A');
+	});
+
+	it('Bug 4b: live syncVault clears stale staging and applyStagedSync rejects older staged revisions', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`b4b-a-${crypto.randomUUID()}`);
+		const vaultA = new VaultStore(dbA);
+		await vaultA.createVault('stale-pass-1234');
+		const note = await vaultA.createNode(null, 'Nota evolutiva');
+		await vaultA.saveNodeContent(note.id, 'v1');
+		const cal = await vaultA.createCalendarItem({
+			kind: 'event',
+			title: 'Evento v1',
+			date: '2026-12-25',
+		});
+		const a1 = await vaultA.syncWithAdapter(remote, {});
+
+		const remoteMetaRaw = await remote.getText('vault.meta.json');
+		const dbB = new VaultDb(`b4b-b-${crypto.randomUUID()}`);
+		const vaultB = new VaultStore(dbB);
+		await vaultB.importRemoteVaultMeta(JSON.parse(remoteMetaRaw!));
+		await vaultB.unlock('stale-pass-1234');
+		const b1 = await vaultB.syncWithAdapter(remote, {});
+
+		// A publishes rev=2
+		await new Promise((r) => setTimeout(r, 15));
+		await vaultA.saveNodeContent(note.id, 'v2-vieja-en-staging');
+		await vaultA.updateCalendarItem(cal.id, { title: 'Evento v2' });
+		const a2 = await vaultA.syncWithAdapter(remote, a1.syncedNodeRevs, a1.syncedFileEtags);
+
+		// Snapshot rev=2 bundles while B is locked (simulates stale staging)
+		vaultB.lock();
+		await blindSyncLockedVault(dbB, remote, b1.syncedFileEtags);
+		const staleNodeEntry = (await dbB.getAllStagedRemoteFiles()).find(
+			(s) => s.path === `nodes/${note.id}.enc`,
+		)!;
+		const staleCalEntry = (await dbB.getAllStagedRemoteFiles()).find(
+			(s) => s.path === `calendar/${cal.id}.enc`,
+		)!;
+		expect(staleNodeEntry).toBeDefined();
+		expect(staleCalEntry).toBeDefined();
+
+		// A advances to rev=3!
+		await new Promise((r) => setTimeout(r, 15));
+		await vaultA.saveNodeContent(note.id, 'v3-actual-ganadora');
+		await vaultA.updateCalendarItem(cal.id, { title: 'Evento v3' });
+		await vaultA.syncWithAdapter(remote, a2.syncedNodeRevs, a2.syncedFileEtags);
+
+		// B unlocks and runs a live sync FIRST -> advances to v3 AND must clear stale staging!
+		await vaultB.unlock('stale-pass-1234');
+		const bLive = await vaultB.syncWithAdapter(remote, b1.syncedNodeRevs, b1.syncedFileEtags);
+		expect(await vaultB.getNodeBodyText(note.id)).toBe('v3-actual-ganadora');
+		expect(vaultB.calendarItems.find((c) => c.id === cal.id)?.title).toBe('Evento v3');
+		expect(await dbB.countStagedRemoteFiles()).toBe(0);
+
+		// Even if stale rev=2 entries are re-inserted directly into sync_staging, applyStagedSync MUST ignore them (both clean and dirty)!
+		await dbB.putStagedRemoteFile(staleNodeEntry);
+		await dbB.putStagedRemoteFile(staleCalEntry);
+		const cleanRes = await vaultB.applyStagedSync(bLive.syncedNodeRevs, bLive.syncedFileEtags);
+		expect(cleanRes?.summary.pulledNodes ?? 0).toBe(0);
+		expect(cleanRes?.summary.conflicts ?? 0).toBe(0);
+		expect(await vaultB.getNodeBodyText(note.id)).toBe('v3-actual-ganadora');
+		expect(vaultB.calendarItems.find((c) => c.id === cal.id)?.title).toBe('Evento v3');
+		expect(await dbB.countStagedRemoteFiles()).toBe(0);
+
+		// Dirty local at v4 vs stale rev=2 staged entry -> 0 conflicts, v4 preserved!
+		await vaultB.saveNodeContent(note.id, 'v4-local-dirty');
+		await dbB.putStagedRemoteFile(staleNodeEntry);
+		const dirtyRes = await vaultB.applyStagedSync(bLive.syncedNodeRevs, bLive.syncedFileEtags);
+		expect(dirtyRes?.summary.conflicts ?? 0).toBe(0);
+		expect(await vaultB.getNodeBodyText(note.id)).toBe('v4-local-dirty');
+		expect(await dbB.countStagedRemoteFiles()).toBe(0);
+	});
 });
