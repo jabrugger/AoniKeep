@@ -36,7 +36,7 @@
 	import { VaultDb } from '../lib/storage/vaultDb.js';
 	import { containers } from '../lib/stores/containers.svelte.js';
 	import { reminderManager } from '../lib/stores/reminders.svelte.js';
-	import { syncManager } from '../lib/stores/sync.svelte.js';
+	import { getSyncProviderLabel, syncManager } from '../lib/stores/sync.svelte.js';
 	import { theme } from '../lib/stores/theme.svelte.js';
 	import { updateStore } from '../lib/stores/update.svelte.js';
 	import type { VaultStore } from '../lib/stores/vault.svelte.js';
@@ -79,6 +79,15 @@
 
 	const activeVault = $derived(containers.activeVault);
 	const activeContainer = $derived(containers.activeContainer);
+	const activeSyncProvider = $derived(
+		activeContainer ? syncManager.getProvider(activeContainer.id, activeContainer.name) : 'none',
+	);
+	const activeSyncConnected = $derived(
+		activeContainer ? syncManager.isConnected(activeContainer.id) : false,
+	);
+	const activeSyncNeedsNetwork = $derived(
+		activeSyncProvider !== 'local-folder' && activeSyncProvider !== 'none',
+	);
 	const tocHeadings = $derived<TocHeading[]>(
 		activeVault &&
 			!activeVault.isSelectedProtectedLocked &&
@@ -702,19 +711,25 @@
 							<button
 								type="button"
 								class="top-btn"
-								title="Sincronización en la nube"
+								title={activeSyncConnected
+									? `Sincronización (${getSyncProviderLabel(activeSyncProvider)})`
+									: 'Sincronización (Drive, WebDAV o carpeta local)'}
 								onclick={() => {
 									flushPendingSave();
 									syncModalOpen = true;
 								}}>
 								{#if activeContainer && syncManager.getStatus(activeContainer.id) === 'syncing'}
 									🔄 Sync…
-								{:else if !syncManager.online}
+								{:else if activeSyncConnected && activeSyncNeedsNetwork && !syncManager.online}
 									☁️ Offline
-								{:else if activeContainer && syncManager.isConnected(activeContainer.id)}
-									☁️ Sync ✓
+								{:else if activeSyncConnected}
+									{activeSyncProvider === 'local-folder'
+										? '📁'
+										: activeSyncProvider === 'webdav'
+											? '🌐'
+											: '☁️'} Sync ✓
 								{:else}
-									☁️ Sync
+									🔄 Sync
 								{/if}
 							</button>
 							<button

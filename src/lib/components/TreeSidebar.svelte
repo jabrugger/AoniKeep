@@ -29,10 +29,10 @@
 	const syncConnected = $derived(containerId ? syncManager.isConnected(containerId) : false);
 	const syncExpired = $derived(containerId ? syncManager.isSessionExpired(containerId) : false);
 	const syncProvider = $derived(
-		containerId ? syncManager.getProvider(containerId, containerName) : 'google-drive',
+		containerId ? syncManager.getProvider(containerId, containerName) : 'none',
 	);
 	const providerLabel = $derived(getSyncProviderLabel(syncProvider));
-	const needsNetwork = $derived(syncProvider !== 'local-folder');
+	const needsNetwork = $derived(syncProvider !== 'local-folder' && syncProvider !== 'none');
 	const syncSummary = $derived(containerId ? (syncManager.summaryByContainer[containerId] ?? null) : null);
 	const syncError = $derived(containerId ? (syncManager.errorByContainer[containerId] ?? null) : null);
 	const lastSyncAt = $derived(
@@ -392,7 +392,7 @@
 					{#if syncStatus === 'syncing'}
 						<span class="dot syncing"></span>
 						<strong>Sincronizando…</strong>
-					{:else if needsNetwork && !syncManager.online}
+					{:else if (syncConnected || syncExpired) && needsNetwork && !syncManager.online}
 						<span class="dot offline"></span>
 						<strong>Sin conexión</strong>
 					{:else if syncStatus === 'error'}
@@ -413,13 +413,15 @@
 					{#if syncError}
 						{syncError}
 					{:else if syncSummary}
-						Última: {formatSyncTime(lastSyncAt)} · ↑{syncSummary.pushedNodes + (syncSummary.pushedCalendar ?? 0)} ↓{syncSummary.pulledNodes + (syncSummary.pulledCalendar ?? 0)}
+						{syncProvider !== 'none' ? `${providerLabel} · ` : ''}{formatSyncTime(lastSyncAt)} · ↑{syncSummary.pushedNodes + (syncSummary.pushedCalendar ?? 0)} ↓{syncSummary.pulledNodes + (syncSummary.pulledCalendar ?? 0)}
 					{:else if lastSyncAt}
-						Última: {formatSyncTime(lastSyncAt)}
+						{syncProvider !== 'none' ? `${providerLabel} · ` : ''}Última: {formatSyncTime(lastSyncAt)}
 					{:else if syncConnected}
 						{providerLabel} listo
+					{:else if syncExpired && syncProvider !== 'none'}
+						Reconectar {providerLabel}
 					{:else}
-						Configurar {providerLabel}
+						Drive, WebDAV o carpeta local
 					{/if}
 				</span>
 			</button>
@@ -437,7 +439,7 @@
 					type="button"
 					class="force-sync-btn secondary"
 					onclick={() => onopensync?.()}>
-					{syncExpired ? '☁️ Reconectar' : '☁️ Conectar sync'}
+					{syncExpired ? '🔄 Reconectar' : '🔄 Configurar sync'}
 				</button>
 			{/if}
 		</footer>

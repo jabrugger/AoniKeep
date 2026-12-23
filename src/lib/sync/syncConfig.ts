@@ -9,7 +9,7 @@ export function loadContainerSyncConfig(
 	containerName: string,
 ): ContainerSyncConfig {
 	const defaults: ContainerSyncConfig = {
-		provider: 'google-drive',
+		provider: 'none',
 		googleClientId: '',
 		googleDriveSpace: 'appDataFolder',
 		folderName: `AoniKeep - ${containerName}`,
@@ -28,9 +28,10 @@ export function loadContainerSyncConfig(
 		const raw = localStorage.getItem(configKey(containerId));
 		if (!raw) return defaults;
 		const parsed = JSON.parse(raw) as Partial<ContainerSyncConfig>;
-		// Existing configs saved before `googleDriveSpace` existed used visible My Drive folders ('drive').
+		// Legacy configs saved before `provider` / `googleDriveSpace` existed used Google Drive visible folders.
+		const migratedProvider = parsed.provider ?? 'google-drive';
 		const migratedSpace = parsed.googleDriveSpace ?? 'drive';
-		return { ...defaults, ...parsed, googleDriveSpace: migratedSpace };
+		return { ...defaults, ...parsed, provider: migratedProvider, googleDriveSpace: migratedSpace };
 	} catch {
 		return defaults;
 	}

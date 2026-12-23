@@ -3,7 +3,7 @@
 	import { isBiometricPlatformAvailable } from '../crypto/biometricUnlock.js';
 	import { generatePassword } from '../crypto/secretsCrypto.js';
 	import { reminderManager } from '../stores/reminders.svelte.js';
-	import { syncManager } from '../stores/sync.svelte.js';
+	import { getSyncProviderLabel, syncManager } from '../stores/sync.svelte.js';
 	import type { VaultStore } from '../stores/vault.svelte.js';
 	import { isTauriDesktop } from '../sync/googleAuth.js';
 
@@ -236,14 +236,15 @@
 			rotShowNew = false;
 
 			if (containerId && syncManager.isConnected(containerId)) {
+				const providerLabel = getSyncProviderLabel(syncManager.getProvider(containerId, containerName));
 				try {
 					await syncManager.syncNow(containerId, containerName, vault);
-					rotSuccess = `Clave maestra rotada (llave v${res.keyGeneration}: ${res.nodeCount} nodos, ${res.attachmentCount} adjuntos, ${res.calendarCount} eventos) y sincronizada en Google Drive. Recordá volver a configurar tu PIN/huella.`;
+					rotSuccess = `Clave maestra rotada (llave v${res.keyGeneration}: ${res.nodeCount} nodos, ${res.attachmentCount} adjuntos, ${res.calendarCount} eventos) y sincronizada con ${providerLabel}. Recordá volver a configurar tu PIN/huella.`;
 				} catch {
-					rotSuccess = `Clave maestra rotada localmente (llave v${res.keyGeneration}), pero falló la sincronización inmediata. Sincronizá con Google Drive cuando tengas conexión y volvé a configurar tu PIN/huella.`;
+					rotSuccess = `Clave maestra rotada localmente (llave v${res.keyGeneration}), pero falló la sincronización inmediata con ${providerLabel}. Sincronizá nuevamente cuando puedas y volvé a configurar tu PIN/huella.`;
 				}
 			} else {
-				rotSuccess = `Clave maestra rotada (llave v${res.keyGeneration}: ${res.nodeCount} nodos, ${res.attachmentCount} adjuntos, ${res.calendarCount} eventos). Si usás Google Drive, sincronizá para subir los sobres re-cifrados. Recordá volver a configurar tu PIN/huella.`;
+				rotSuccess = `Clave maestra rotada (llave v${res.keyGeneration}: ${res.nodeCount} nodos, ${res.attachmentCount} adjuntos, ${res.calendarCount} eventos). Si usás sincronización, sincronizá para subir los sobres re-cifrados. Recordá volver a configurar tu PIN/huella.`;
 			}
 		} catch (err) {
 			rotError = err instanceof Error ? err.message : 'No se pudo cambiar la clave maestra.';
@@ -307,7 +308,7 @@
 			</section>
 
 			<p class="intro-note">
-				🔐 Configuración <strong>exclusiva de esta instalación</strong> (nunca se sincroniza a Google Drive). Tu clave maestra sigue siendo la llave principal y siempre podés usarla como respaldo.
+				🔐 Configuración <strong>exclusiva de esta instalación</strong> (nunca sale de este equipo ni se sincroniza). Tu clave maestra sigue siendo la llave principal y siempre podés usarla como respaldo.
 			</p>
 
 			{#if desktopMode}
@@ -319,7 +320,7 @@
 						</span>
 					</div>
 					<p class="hint">
-						El contenedor sigue <strong>100% cifrado E2EE</strong> en disco y en la nube. En esta PC de confianza guarda la llave derivada en el Administrador de credenciales de Windows para abrir directo al iniciar sin escribir la clave cada vez.
+						El contenedor sigue <strong>100% cifrado E2EE</strong> en disco y al sincronizar. En esta PC de confianza guarda la llave derivada en el Administrador de credenciales de Windows para abrir directo al iniciar sin escribir la clave cada vez.
 					</p>
 					<form class="form" onsubmit={handleEnableRememberOnDevice}>
 						<label class="field">
@@ -482,7 +483,7 @@
 					<span class="badge">Llave v{vault.vaultMeta?.keyGeneration ?? 1}</span>
 				</div>
 				<p class="hint">
-					Re-cifra todas las notas, adjuntos, historial y calendario con una nueva clave y un nuevo <code>salt</code>. Borra el PIN/huella de este dispositivo para que los vuelvas a configurar. Si Google Drive está conectado, sube automáticamente los sobres re-cifrados (los demás dispositivos deberán usar la nueva clave).
+					Re-cifra todas las notas, adjuntos, historial y calendario con una nueva clave y un nuevo <code>salt</code>. Borra el PIN/huella de este dispositivo para que los vuelvas a configurar. Si tenés un proveedor de sincronización conectado, sube automáticamente los sobres re-cifrados (los demás dispositivos deberán usar la nueva clave).
 				</p>
 
 				{#if !rotOpen}

@@ -119,4 +119,22 @@ describe('SyncManager container-lock isolation', () => {
 		expect(sync.isConnected(c1.id)).toBe(false);
 		expect(sync.isConnected(c2.id)).toBe(false);
 	});
+
+	it('reports requiresNetwork accurately across all sync providers', () => {
+		const sync = new SyncManager();
+		expect(sync.getProvider('', '')).toBe('none');
+		expect(sync.requiresNetwork('', '')).toBe(false);
+
+		expect(sync.getProvider('unconfigured-c', 'Personal')).toBe('none');
+		expect(sync.requiresNetwork('unconfigured-c', 'Personal')).toBe(false);
+
+		sync.updateConfig('local-c', 'Local', { provider: 'local-folder' });
+		expect(sync.requiresNetwork('local-c', 'Local')).toBe(false);
+
+		sync.updateConfig('drive-c', 'Drive', { provider: 'google-drive' });
+		expect(sync.requiresNetwork('drive-c', 'Drive')).toBe(true);
+
+		sync.updateConfig('dav-c', 'WebDAV', { provider: 'webdav' });
+		expect(sync.requiresNetwork('dav-c', 'WebDAV')).toBe(true);
+	});
 });

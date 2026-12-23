@@ -48,7 +48,12 @@
 			title: 'Buscar en contenido de notas (Ctrl+Shift+F)',
 			keywords: 'buscar texto global',
 		},
-		{ id: 'open-sync', icon: '☁️', title: 'Sincronización con Google Drive', keywords: 'sync nube drive' },
+		{
+			id: 'open-sync',
+			icon: '🔄',
+			title: 'Sincronización (Drive, WebDAV, carpeta local)',
+			keywords: 'sync nube drive webdav nextcloud carpeta local syncthing',
+		},
 		{ id: 'open-access', icon: '🔑', title: 'Acceso rápido (PIN, huella y auto-bloqueo)', keywords: 'pin huella biometria autolock seguridad' },
 		{ id: 'lock-vault', icon: '🔒', title: 'Bloquear contenedor (Ctrl+Shift+L)', keywords: 'bloquear cerrar sesion lock' },
 	];

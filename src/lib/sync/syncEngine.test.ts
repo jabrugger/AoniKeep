@@ -659,6 +659,23 @@ describe('syncEngine (E2EE granular sync & conflict resolution)', () => {
 		await verifyRescuedLinks(dbA, keyA);
 	});
 
+	it('defaults fresh unconfigured syncConfig to provider none', () => {
+		const cid = `fresh-${crypto.randomUUID()}`;
+		const cfg = loadContainerSyncConfig(cid, 'Personal');
+		expect(cfg.provider).toBe('none');
+	});
+
+	it('migrates legacy saved syncConfig without provider or googleDriveSpace to Google Drive visible folder', () => {
+		const cid = `legacy-${crypto.randomUUID()}`;
+		localStorage.setItem(
+			`aonikeep-sync-cfg-${cid}`,
+			JSON.stringify({ folderName: 'AoniKeep - Personal' }),
+		);
+		const cfg = loadContainerSyncConfig(cid, 'Personal');
+		expect(cfg.provider).toBe('google-drive');
+		expect(cfg.googleDriveSpace).toBe('drive');
+	});
+
 	it('migrates legacy saved syncConfig without googleDriveSpace to visible drive folder', () => {
 		const cid = `legacy-${crypto.randomUUID()}`;
 		localStorage.setItem(

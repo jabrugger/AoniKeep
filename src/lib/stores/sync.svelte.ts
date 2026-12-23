@@ -104,12 +104,13 @@ export class SyncManager {
 	getProvider(containerId: string, containerName = ''): SyncProvider {
 		const cached = this.providerByContainer[containerId];
 		if (cached) return cached;
-		if (!containerId) return 'google-drive';
+		if (!containerId) return 'none';
 		return this.getConfig(containerId, containerName).provider;
 	}
 
 	requiresNetwork(containerId: string, containerName = ''): boolean {
-		return this.getProvider(containerId, containerName) !== 'local-folder';
+		const provider = this.getProvider(containerId, containerName);
+		return provider !== 'local-folder' && provider !== 'none';
 	}
 
 	updateConfig(

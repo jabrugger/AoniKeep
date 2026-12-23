@@ -44,10 +44,13 @@
 	const status = $derived(syncManager.getStatus(containerId));
 	const summary = $derived(syncManager.summaryByContainer[containerId] ?? null);
 	const syncError = $derived(localError ?? syncManager.errorByContainer[containerId] ?? null);
-	const providerLabel = $derived(getSyncProviderLabel(cfg.provider));
-	const needsNetwork = $derived(cfg.provider !== 'local-folder');
+	const selectedProvider = $derived<Exclude<SyncProvider, 'none'>>(
+		cfg.provider === 'none' ? 'google-drive' : cfg.provider,
+	);
+	const providerLabel = $derived(getSyncProviderLabel(selectedProvider));
+	const needsNetwork = $derived(selectedProvider !== 'local-folder');
 	const isInsecureWebDav = $derived(
-		cfg.provider === 'webdav' && (cfg.webdavUrl ?? '').trim().toLowerCase().startsWith('http://'),
+		selectedProvider === 'webdav' && (cfg.webdavUrl ?? '').trim().toLowerCase().startsWith('http://'),
 	);
 
 	function saveFields() {
@@ -95,6 +98,7 @@
 		busy = true;
 		try {
 			await syncManager.connectGoogleDrive(containerId, containerName, vault);
+			cfg = syncManager.getConfig(containerId, containerName);
 		} catch (err) {
 			localError = err instanceof Error ? err.message : 'No se pudo conectar con Google Drive.';
 		} finally {
@@ -199,7 +203,7 @@
 			if (e.key === 'Escape') onclose();
 		}}>
 		<header class="modal-header">
-			<strong>☁️ Sincronización — {containerName}</strong>
+			<strong>🔄 Sincronización — {containerName}</strong>
 			<button type="button" class="close-btn" aria-label="Cerrar" onclick={onclose}>×</button>
 		</header>
 
@@ -211,7 +215,7 @@
 			<label class="field">
 				<span>Proveedor de sincronización</span>
 				<select
-					value={cfg.provider === 'none' ? 'google-drive' : cfg.provider}
+					value={selectedProvider}
 					disabled={connected || busy || disconnecting}
 					onchange={handleProviderChange}>
 					<option value="google-drive">☁️ Google Drive</option>
@@ -343,8 +347,8 @@
 				<input type="checkbox" bind:checked={cfg.autoSync} onchange={saveFields} />
 				<span>
 					{needsNetwork
-						? 'Sincronizar automáticamente al reconectar'
-						: 'Sincronizar automáticamente cada pocos minutos'}
+						? 'Sincronizar automáticamente al iniciar, al reconectar y cada pocos minutos'
+						: 'Sincronizar automáticamente al iniciar y cada pocos minutos'}
 				</span>
 			</label>
 
