@@ -363,7 +363,7 @@
 
 				<label class="field">
 					<span>Clave maestra <small>(mín. 8 caracteres — cifra todo el contenedor)</small></span>
-					<input type="password" bind:value={newPassword} autocomplete="new-password" placeholder="••••••••" required disabled={busy} />
+					<input type="password" bind:value={newPassword} autocomplete="new-password" placeholder="Escribí una clave maestra" required disabled={busy} />
 				</label>
 
 				<label class="field">
@@ -457,7 +457,7 @@
 
 				<label class="field">
 					<span>Clave maestra del contenedor</span>
-					<input type="password" bind:value={drivePassword} autocomplete="current-password" placeholder="••••••••" required disabled={busy} />
+					<input type="password" bind:value={drivePassword} autocomplete="current-password" placeholder="Ingresá la clave maestra" required disabled={busy} />
 				</label>
 
 				{#if linkProvider === 'google-drive'}
@@ -524,7 +524,7 @@
 
 				<label class="field">
 					<span>Nueva clave maestra local <small>(mín. 8 caracteres)</small></span>
-					<input type="password" bind:value={importMasterPass} autocomplete="new-password" placeholder="••••••••" required disabled={busy} />
+					<input type="password" bind:value={importMasterPass} autocomplete="new-password" placeholder="Escribí una clave maestra" required disabled={busy} />
 				</label>
 
 				<label class="field">

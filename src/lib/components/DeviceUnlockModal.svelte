@@ -293,7 +293,7 @@
 							type="password"
 							bind:value={pinMasterPassword}
 							autocomplete="current-password"
-							placeholder="••••••••••••"
+							placeholder="Ingresá tu clave maestra actual"
 							required />
 					</label>
 
@@ -304,7 +304,7 @@
 								type="password"
 								bind:value={newPin}
 								autocomplete="off"
-								placeholder="••••"
+								placeholder="Elegí un PIN"
 								minlength="4"
 								required />
 						</label>
@@ -314,7 +314,7 @@
 								type="password"
 								bind:value={confirmPin}
 								autocomplete="off"
-								placeholder="••••"
+								placeholder="Repetí el PIN"
 								minlength="4"
 								required />
 						</label>
@@ -370,7 +370,7 @@
 								type="password"
 								bind:value={bioMasterPassword}
 								autocomplete="current-password"
-								placeholder="••••••••••••"
+								placeholder="Ingresá tu clave maestra actual"
 								required />
 						</label>
 
@@ -422,7 +422,7 @@
 								type="password"
 								bind:value={rotCurrent}
 								autocomplete="current-password"
-								placeholder="••••••••••••"
+								placeholder="Ingresá tu clave maestra actual"
 								required
 								disabled={rotBusy} />
 						</label>
@@ -434,7 +434,7 @@
 									type={rotShowNew ? 'text' : 'password'}
 									bind:value={rotNew}
 									autocomplete="new-password"
-									placeholder="••••••••••••"
+									placeholder="Escribí la nueva clave maestra"
 									minlength="8"
 									required
 									disabled={rotBusy} />

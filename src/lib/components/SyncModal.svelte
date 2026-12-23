@@ -299,7 +299,7 @@
 								type="password"
 								bind:value={webdavPassword}
 								autocomplete="current-password"
-								placeholder="••••••••"
+								placeholder="Ingresá la contraseña"
 								disabled={busy} />
 						</label>
 					{/if}

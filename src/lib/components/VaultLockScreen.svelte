@@ -154,7 +154,7 @@
 						type="password"
 						bind:value={devicePin}
 						autocomplete="off"
-						placeholder="••••"
+						placeholder="Ingresá tu PIN"
 						required
 						disabled={busy || bioBusy} />
 				</label>
@@ -165,7 +165,7 @@
 						type="password"
 						bind:value={password}
 						autocomplete={isSetup ? 'new-password' : 'current-password'}
-						placeholder="••••••••••••"
+						placeholder={isSetup ? 'Escribí una clave maestra (mín. 8 caracteres)' : 'Ingresá tu clave maestra'}
 						required
 						disabled={busy || bioBusy} />
 				</label>
