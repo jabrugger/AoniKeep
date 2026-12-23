@@ -21,6 +21,7 @@ export function loadContainerSyncConfig(
 		intervalMinutes: 5,
 		lastSyncAt: null,
 		syncedNodeRevs: {},
+		syncedNodeWriteIds: {},
 		syncedFileEtags: {},
 	};
 	if (typeof localStorage === 'undefined') return defaults;

@@ -866,11 +866,13 @@ export class SyncManager {
 
 			const result = await vault.syncWithAdapter(adapter, cfg.syncedNodeRevs, cfg.syncedFileEtags, {
 				rotationBaseline: options?.rotationBaseline,
+				prevSyncedWriteIds: cfg.syncedNodeWriteIds,
 			});
 
 			this.updateConfig(containerId, containerName, {
 				lastSyncAt: result.summary.timestamp,
 				syncedNodeRevs: result.syncedNodeRevs,
+				syncedNodeWriteIds: result.syncedNodeWriteIds,
 				syncedFileEtags: result.syncedFileEtags,
 			});
 

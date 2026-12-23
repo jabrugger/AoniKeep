@@ -274,7 +274,7 @@
 							</button>
 						</div>
 						<small class="space-hint">
-							Funciona 100% offline. AoniKeep escribe archivos cifrados de forma atómica e ignora automáticamente archivos temporales o <code>.sync-conflict-</code> de Syncthing.
+							Funciona 100% offline. AoniKeep escribe archivos cifrados de forma atómica, ignora archivos temporales y procesa automáticamente los archivos <code>.sync-conflict-</code> de Syncthing en <strong>Conflictos</strong>.
 						</small>
 					</div>
 				{/if}

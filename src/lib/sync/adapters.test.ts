@@ -242,6 +242,205 @@ describe('LocalFolderAdapter (Syncthing / carpeta local)', () => {
 		const pulledCal = await dbB.getAllCalendarItems(keyB);
 		expect(pulledCal.find((c) => c.id === 'cal-local-1')?.title).toBe('Reunión privada');
 	});
+
+	it('Bug 3a: detects same-rev replacement by Syncthing via writeId, converges both devices, and saves loser in Conflictos', async () => {
+		const { backend, files } = createMockLocalBackend();
+		const dirA = 'C:\\SyncthingA';
+		const dirB = 'C:\\SyncthingB';
+		const adapterA = new LocalFolderAdapter(dirA, true, backend);
+		const adapterB = new LocalFolderAdapter(dirB, true, backend);
+
+		const dbA = new VaultDb(`st3a-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`st3a-b-${crypto.randomUUID()}`);
+		const { meta, key: keyA } = await createVaultMeta('syncthing-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'syncthing-pass');
+
+		const now = Date.now();
+		const baseMeta: NodeMeta = {
+			id: 'note-sync-1',
+			parentId: null,
+			order: 0,
+			title: 'Nota compartida',
+			icon: null,
+			color: null,
+			isReadOnly: false,
+			isProtected: false,
+			attachmentIds: [],
+			createdAt: now,
+			updatedAt: now,
+			deletedAt: null,
+			rev: 1,
+		};
+		await dbA.saveNodeMeta(keyA, baseMeta, true);
+		await dbA.saveNodeBody(keyA, { id: 'note-sync-1', content: 'v1', updatedAt: now, rev: 1 }, true);
+		const a0 = await syncVault(dbA, keyA, adapterA, {});
+
+		// Replicate initial state from dirA -> dirB
+		for (const [k, v] of Array.from(files.entries())) {
+			if (k.startsWith(`${dirA}::`)) {
+				files.set(`${dirB}::${k.slice(dirA.length + 2)}`, { ...v });
+			}
+		}
+		const b0 = await syncVault(dbB, keyB, adapterB, {});
+
+		// Both A and B edit offline and sync into their own folder copy (BOTH produce rev=2 with different writeIds!)
+		await dbA.saveNodeMeta(keyA, { ...baseMeta, rev: 2, updatedAt: now + 1000 }, true);
+		await dbA.saveNodeBody(keyA, { id: 'note-sync-1', content: 'texto-de-A', updatedAt: now + 1000, rev: 2 }, true);
+		const a1 = await syncVault(dbA, keyA, adapterA, a0.syncedNodeRevs, {
+			prevSyncedEtags: a0.syncedFileEtags,
+		});
+
+		await dbB.saveNodeMeta(keyB, { ...baseMeta, rev: 2, updatedAt: now + 2000 }, true);
+		await dbB.saveNodeBody(keyB, { id: 'note-sync-1', content: 'texto-de-B', updatedAt: now + 2000, rev: 2 }, true);
+		const b1 = await syncVault(dbB, keyB, adapterB, b0.syncedNodeRevs, {
+			prevSyncedEtags: b0.syncedFileEtags,
+		});
+
+		// Syncthing replaces A's file with B's file (rev=2 wins the filesystem race)
+		const bNodeFile = files.get(`${dirB}::nodes/note-sync-1.enc`)!;
+		files.set(`${dirA}::nodes/note-sync-1.enc`, { ...bNodeFile, etag: 'syncthing-replaced-etag' });
+
+		// A syncs (re-reads note-sync-1.enc -> rev is still 2, writeId differs!)
+		const a2 = await syncVault(dbA, keyA, adapterA, a1.syncedNodeRevs, {
+			prevSyncedEtags: a1.syncedFileEtags,
+			prevSyncedWriteIds: a1.syncedNodeWriteIds,
+		});
+
+		// Replicate A's folder back to B's folder
+		for (const [k, v] of Array.from(files.entries())) {
+			if (k.startsWith(`${dirA}::`)) {
+				files.set(`${dirB}::${k.slice(dirA.length + 2)}`, { ...v, etag: `rep-${v.etag}` });
+			}
+		}
+		await syncVault(dbB, keyB, adapterB, b1.syncedNodeRevs, {
+			prevSyncedEtags: b1.syncedFileEtags,
+			prevSyncedWriteIds: b1.syncedNodeWriteIds,
+		});
+
+		expect(a2.summary.conflicts).toBe(1);
+		expect((await dbA.getNodeBody(keyA, 'note-sync-1'))?.content).toBe('texto-de-B');
+		expect((await dbB.getNodeBody(keyB, 'note-sync-1'))?.content).toBe('texto-de-B');
+
+		const aConflicts = (await dbA.getAllNodeMeta(keyA)).filter(
+			(n) => n.deletedAt === null && n.title.includes('(Conflicto'),
+		);
+		const bConflicts = (await dbB.getAllNodeMeta(keyB)).filter(
+			(n) => n.deletedAt === null && n.title.includes('(Conflicto'),
+		);
+		expect(aConflicts).toHaveLength(1);
+		expect(bConflicts).toHaveLength(1);
+		expect((await dbA.getNodeBody(keyA, aConflicts[0].id))?.content).toBe('texto-de-A');
+		expect((await dbB.getNodeBody(keyB, bConflicts[0].id))?.content).toBe('texto-de-A');
+	});
+
+	it('Bug 3b: processes Syncthing .sync-conflict-* files into Conflictos without duplicating across devices', async () => {
+		const { backend, files } = createMockLocalBackend();
+		const dirA = 'C:\\SyncthingConfA';
+		const dirB = 'C:\\SyncthingConfB';
+		const adapterA = new LocalFolderAdapter(dirA, true, backend);
+		const adapterB = new LocalFolderAdapter(dirB, true, backend);
+
+		const dbA = new VaultDb(`st3b-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`st3b-b-${crypto.randomUUID()}`);
+		const { meta, key: keyA } = await createVaultMeta('syncthing-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'syncthing-pass');
+
+		const now = Date.now();
+		const baseMeta: NodeMeta = {
+			id: 'note-sc-1',
+			parentId: null,
+			order: 0,
+			title: 'Nota SC',
+			icon: null,
+			color: null,
+			isReadOnly: false,
+			isProtected: false,
+			attachmentIds: [],
+			createdAt: now,
+			updatedAt: now,
+			deletedAt: null,
+			rev: 1,
+		};
+		await dbA.saveNodeMeta(keyA, baseMeta, true);
+		await dbA.saveNodeBody(keyA, { id: 'note-sc-1', content: 'v1', updatedAt: now, rev: 1 }, true);
+		const a0 = await syncVault(dbA, keyA, adapterA, {});
+
+		// B creates its own v2 on the same file
+		await dbB.saveNodeMeta(keyB, { ...baseMeta, rev: 2, updatedAt: now + 2000 }, true);
+		await dbB.saveNodeBody(keyB, { id: 'note-sc-1', content: 'version-en-principal-B', updatedAt: now + 2000, rev: 2 }, true);
+		const b0 = await syncVault(dbB, keyB, adapterB, {});
+
+		// A edits v2 into dirA to obtain a valid encrypted bundle
+		await dbA.saveNodeMeta(keyA, { ...baseMeta, rev: 2, updatedAt: now + 1000 }, true);
+		await dbA.saveNodeBody(keyA, { id: 'note-sc-1', content: 'version-en-sync-conflict-A', updatedAt: now + 1000, rev: 2 }, true);
+		const a1 = await syncVault(dbA, keyA, adapterA, a0.syncedNodeRevs);
+
+		// Simulate Syncthing leaving BOTH devices with the exact same .sync-conflict-* file AND main B file
+		const conflictRel = 'nodes/note-sc-1.sync-conflict-20261222-220000-DEVA.enc';
+		const mainB = files.get(`${dirB}::nodes/note-sc-1.enc`)!;
+		const conflictA = files.get(`${dirA}::nodes/note-sc-1.enc`)!;
+		const metaJson = files.get(`${dirB}::vault.meta.json`)!;
+
+		files.set(`${dirA}::vault.meta.json`, { ...metaJson });
+		files.set(`${dirA}::nodes/note-sc-1.enc`, { ...mainB, etag: 'main-b-1' });
+		files.set(`${dirA}::${conflictRel}`, { ...conflictA, etag: 'sc-a-1' });
+
+		files.set(`${dirB}::nodes/note-sc-1.enc`, { ...mainB, etag: 'main-b-1' });
+		files.set(`${dirB}::${conflictRel}`, { ...conflictA, etag: 'sc-a-1' });
+
+		// Both A and B process the .sync-conflict-* file BEFORE either replicates its deletion
+		const a2 = await syncVault(dbA, keyA, adapterA, a1.syncedNodeRevs);
+		const b1 = await syncVault(dbB, keyB, adapterB, b0.syncedNodeRevs);
+
+		// Replicate A's newly created conflict copy to dirB and sync B again
+		for (const [k, v] of Array.from(files.entries())) {
+			if (k.startsWith(`${dirA}::`) && !k.includes('.sync-conflict-')) {
+				const rel = k.slice(dirA.length + 2);
+				if (rel !== 'nodes/note-sc-1.enc') {
+					files.set(`${dirB}::${rel}`, { ...v });
+				}
+			}
+		}
+		await syncVault(dbB, keyB, adapterB, b1.syncedNodeRevs, {
+			prevSyncedWriteIds: b1.syncedNodeWriteIds,
+		});
+		// And replicate B back to A
+		for (const [k, v] of Array.from(files.entries())) {
+			if (k.startsWith(`${dirB}::`) && !k.includes('.sync-conflict-')) {
+				files.set(`${dirA}::${k.slice(dirB.length + 2)}`, { ...v });
+			}
+		}
+		await syncVault(dbA, keyA, adapterA, a2.syncedNodeRevs, {
+			prevSyncedWriteIds: a2.syncedNodeWriteIds,
+		});
+
+		// The .sync-conflict-* file must have been deleted on both folders
+		expect(files.has(`${dirA}::${conflictRel}`)).toBe(false);
+		expect(files.has(`${dirB}::${conflictRel}`)).toBe(false);
+
+		const aConflicts = (await dbA.getAllNodeMeta(keyA)).filter(
+			(n) => n.deletedAt === null && n.title.includes('(Conflicto'),
+		);
+		const bConflicts = (await dbB.getAllNodeMeta(keyB)).filter(
+			(n) => n.deletedAt === null && n.title.includes('(Conflicto'),
+		);
+		const aRoots = (await dbA.getAllNodeMeta(keyA)).filter(
+			(n) => n.deletedAt === null && n.parentId === null && n.title === 'Conflictos',
+		);
+		const bRoots = (await dbB.getAllNodeMeta(keyB)).filter(
+			(n) => n.deletedAt === null && n.parentId === null && n.title === 'Conflictos',
+		);
+		expect(aRoots).toHaveLength(1);
+		expect(bRoots).toHaveLength(1);
+		expect(aConflicts).toHaveLength(1);
+		expect(bConflicts).toHaveLength(1);
+		expect((await dbA.getNodeBody(keyA, aConflicts[0].id))?.content).toBe('version-en-sync-conflict-A');
+		expect((await dbB.getNodeBody(keyB, bConflicts[0].id))?.content).toBe('version-en-sync-conflict-A');
+	});
 });
 
 describe('WebDavAdapter helpers & RFC 4918 Web transport', () => {

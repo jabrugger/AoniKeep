@@ -29,6 +29,39 @@ pub struct SyncRemoteFileEntry {
     pub etag: Option<String>,
 }
 
+/// Validates a relative sync file path for reading or deleting in a local folder,
+/// additionally permitting Syncthing `.sync-conflict-*.enc` files so SyncEngine
+/// can preserve them under `Conflictos` and clean them up.
+pub fn validate_local_read_or_delete_rel_path(rel_path: &str) -> Result<(), String> {
+    if validate_sync_rel_path(rel_path).is_ok() {
+        return Ok(());
+    }
+    if rel_path.contains('\\') || rel_path.contains('\0') || rel_path.contains("..") {
+        return Err("Ruta de sincronización inválida.".to_string());
+    }
+    let mut parts = rel_path.split('/');
+    let dir = parts.next().unwrap_or("");
+    let file = parts.next().unwrap_or("");
+    if parts.next().is_some() || !ALLOWED_SUBDIRS.contains(&dir) {
+        return Err("Subcarpeta de sincronización no permitida.".to_string());
+    }
+    if file.starts_with('.') || !file.ends_with(".enc") {
+        return Err("Nombre de archivo de sincronización inválido.".to_string());
+    }
+    let Some((base_id, suffix)) = file[..file.len() - 4].split_once(".sync-conflict-") else {
+        return Err("Nombre de archivo de sincronización inválido.".to_string());
+    };
+    let is_safe_seg = |s: &str| {
+        !s.is_empty()
+            && s.len() <= MAX_STEM_LEN
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    if !is_safe_seg(base_id) || !is_safe_seg(suffix) {
+        return Err("Identificador de archivo de conflicto inválido.".to_string());
+    }
+    Ok(())
+}
 /// Validates a relative sync file path to strictly prevent path traversal,
 /// hidden files, temp artifacts, and Syncthing conflict copies.
 pub fn validate_sync_rel_path(rel_path: &str) -> Result<(), String> {
@@ -123,12 +156,11 @@ pub fn local_list_in_dir(dir: &Path) -> Result<Vec<SyncRemoteFileEntry>, String>
             if name_str.starts_with('.')
                 || name_str.ends_with(".tmp")
                 || name_str.ends_with(".aonikeep-tmp")
-                || name_str.contains(".sync-conflict-")
             {
                 continue;
             }
             let rel_path = format!("{subdir}/{name_str}");
-            if validate_sync_rel_path(&rel_path).is_err() {
+            if validate_local_read_or_delete_rel_path(&rel_path).is_err() {
                 continue;
             }
             let Ok(m) = item.metadata() else {
@@ -153,7 +185,7 @@ pub fn local_get_text_in_dir(dir: &Path, rel_path: &str) -> Result<Option<String
     if dir.as_os_str().is_empty() {
         return Err("Seleccioná una carpeta local válida para sincronizar.".to_string());
     }
-    validate_sync_rel_path(rel_path)?;
+    validate_local_read_or_delete_rel_path(rel_path)?;
     let full = dir.join(rel_path);
     match fs::read_to_string(&full) {
         Ok(content) => Ok(Some(content)),
@@ -202,7 +234,7 @@ pub fn local_delete_in_dir(dir: &Path, rel_path: &str) -> Result<(), String> {
     if dir.as_os_str().is_empty() {
         return Err("Seleccioná una carpeta local válida para sincronizar.".to_string());
     }
-    validate_sync_rel_path(rel_path)?;
+    validate_local_read_or_delete_rel_path(rel_path)?;
     let full = dir.join(rel_path);
     match fs::remove_file(&full) {
         Ok(()) => Ok(()),
@@ -965,8 +997,9 @@ mod tests {
         local_put_text_in_dir(&dir, "blobs/b1.enc", "blob-1").unwrap();
         local_put_text_in_dir(&dir, "calendar/c1.enc", "cal-1").unwrap();
 
-        // Noise files that Syncthing or temp writes might leave around
-        fs::write(dir.join("nodes/n1.sync-conflict-20260410-120000-XXXX.enc"), "noise").unwrap();
+        // Noise files that temp writes leave around, plus valid Syncthing conflict copy
+        let sc_rel = "nodes/n1.sync-conflict-20260410-120000-XXXX.enc";
+        fs::write(dir.join(sc_rel), "conflict-cipher").unwrap();
         fs::write(dir.join("nodes/n1.enc.aonikeep-tmp"), "noise").unwrap();
         fs::write(dir.join("nodes/.syncthing.n1.enc.tmp"), "noise").unwrap();
 
@@ -974,8 +1007,16 @@ mod tests {
         let paths: Vec<&str> = listed.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(
             paths,
-            vec!["blobs/b1.enc", "calendar/c1.enc", "nodes/n1.enc", "vault.meta.json"]
+            vec!["blobs/b1.enc", "calendar/c1.enc", "nodes/n1.enc", sc_rel, "vault.meta.json"]
         );
+        // Writing .sync-conflict-* must remain forbidden, while reading/deleting is allowed
+        assert!(local_put_text_in_dir(&dir, sc_rel, "x").is_err());
+        assert_eq!(
+            local_get_text_in_dir(&dir, sc_rel).unwrap().as_deref(),
+            Some("conflict-cipher")
+        );
+        local_delete_in_dir(&dir, sc_rel).unwrap();
+        assert_eq!(local_get_text_in_dir(&dir, sc_rel).unwrap(), None);
 
         assert_eq!(
             local_get_text_in_dir(&dir, "nodes/n1.enc").unwrap().as_deref(),

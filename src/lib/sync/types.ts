@@ -92,5 +92,6 @@ export interface ContainerSyncConfig {
 	intervalMinutes: number;
 	lastSyncAt: number | null;
 	syncedNodeRevs: Record<string, number>;
+	syncedNodeWriteIds?: Record<string, string>;
 	syncedFileEtags?: Record<string, string>;
 }

@@ -1970,10 +1970,11 @@ export class VaultStore {
 		adapter: SyncAdapter,
 		prevSyncedRevs: Record<string, number>,
 		prevSyncedEtags?: Record<string, string>,
-		options?: { rotationBaseline?: Record<string, string> },
+		options?: { rotationBaseline?: Record<string, string>; prevSyncedWriteIds?: Record<string, string> },
 	): Promise<{
 		summary: SyncSummary;
 		syncedNodeRevs: Record<string, number>;
+		syncedNodeWriteIds: Record<string, string>;
 		syncedFileEtags: Record<string, string>;
 	}> {
 		if (!this.key) throw new Error('Desbloqueá este contenedor antes de sincronizar.');
@@ -1981,6 +1982,7 @@ export class VaultStore {
 		try {
 			result = await syncVault(this.db, this.key, adapter, prevSyncedRevs, {
 				prevSyncedEtags,
+				prevSyncedWriteIds: options?.prevSyncedWriteIds,
 				rotationBaseline: options?.rotationBaseline,
 				onNodePulled: (pulledId) => {
 					this.bodyCache.delete(pulledId);
