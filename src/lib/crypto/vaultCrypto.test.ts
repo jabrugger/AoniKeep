@@ -12,6 +12,7 @@ import {
 	createVaultMeta,
 	decryptBytes,
 	decryptJson,
+	deriveVaultKey,
 	encryptBytes,
 	encryptJson,
 	verifyAndUnlockVault,
@@ -106,5 +107,18 @@ describe('vaultCrypto', () => {
 		await expect(syncVault(localDb, key, mockAdapter, {})).rejects.toThrow(
 			VaultVersionMismatchError,
 		);
+	});
+
+	it('rejects salts shorter than 16 bytes in deriveVaultKey and accepts 16/32-byte salts', async () => {
+		const shortSalt = new Uint8Array(new ArrayBuffer(8));
+		await expect(deriveVaultKey('pass-123', shortSalt, 1000)).rejects.toThrow(/Salt de longitud inválida/i);
+
+		const salt16 = new Uint8Array(new ArrayBuffer(16));
+		salt16.fill(1);
+		await expect(deriveVaultKey('pass-123', salt16, 1000)).resolves.toBeDefined();
+
+		const salt32 = new Uint8Array(new ArrayBuffer(32));
+		salt32.fill(2);
+		await expect(deriveVaultKey('pass-123', salt32, 1000)).resolves.toBeDefined();
 	});
 });

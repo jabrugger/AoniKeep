@@ -60,9 +60,11 @@ fn is_version_newer(latest: &str, current: &str) -> bool {
 }
 
 fn extract_tag_from_location(location: &str) -> Option<String> {
-    let marker = "/releases/tag/";
-    let start = location.find(marker)? + marker.len();
-    let tail = &location[start..];
+    let expected_prefix = format!("{}/releases/tag/", REPO_URL);
+    if !location.starts_with(&expected_prefix) {
+        return None;
+    }
+    let tail = &location[expected_prefix.len()..];
     let end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
     let tag = tail[..end].trim();
     if parse_version_triple(tag).is_some() {
@@ -355,6 +357,30 @@ mod tests {
         assert_eq!(
             sha.as_deref(),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+    }
+
+    #[test]
+    fn rejects_spoofed_release_redirect_origins() {
+        assert_eq!(
+            extract_tag_from_location("https://github.com/jabrugger/AoniKeep/releases/tag/v0.2.0"),
+            Some("v0.2.0".to_string())
+        );
+        assert_eq!(
+            extract_tag_from_location("https://github.com/jabrugger/AoniKeep/releases/tag/v0.2.0?ref=1"),
+            Some("v0.2.0".to_string())
+        );
+        assert_eq!(
+            extract_tag_from_location("https://evil.example/releases/tag/v9.9.9"),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_location("https://github.com/other/repo/releases/tag/v9.9.9"),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_location("http://github.com/jabrugger/AoniKeep/releases/tag/v9.9.9"),
+            None
         );
     }
 }

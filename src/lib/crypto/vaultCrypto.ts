@@ -122,6 +122,9 @@ export async function deriveVaultKey(
 	salt: Uint8Array<ArrayBuffer>,
 	iterations = DEFAULT_PBKDF2_ITERATIONS,
 ): Promise<CryptoKey> {
+	if (salt.byteLength < 16) {
+		throw new Error('Salt de longitud inválida para derivación de clave.');
+	}
 	const subtle = globalThis.crypto.subtle;
 	const baseKey = await subtle.importKey('raw', textEncoder.encode(password), 'PBKDF2', false, [
 		'deriveKey',
