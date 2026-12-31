@@ -1,6 +1,6 @@
 [package]
 name = "aonikeep"
-version = "0.1.1"
+version = "0.1.2"
 description = "AoniKeep — Offline-first E2EE hierarchical notes"
 authors = ["jabrugger"]
 edition = "2021"
