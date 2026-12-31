@@ -11,11 +11,9 @@ AoniKeep es una aplicación de notas **offline-first** con cifrado de extremo a 
 ## Modelo criptográfico y de bóvedas
 
 - **Contenedores independientes**: cada contenedor posee su propia base IndexedDB aislada, su propia configuración de sincronización y su propia bóveda.
-- **Dos modos de acceso**:
-  - **Con clave maestra**: derivación con PBKDF2-SHA256 (600.000 iteraciones) y cifrado AES-256-GCM con IV aleatorio por registro. La clave derivada no es extraíble y vive únicamente en memoria mientras la bóveda está desbloqueada.
-  - **Sin clave**: pensado para contenedores que priorizan apertura inmediata sobre cifrado por contraseña.
+- **Acceso con clave maestra**: derivación con PBKDF2-SHA256 (600.000 iteraciones) y cifrado AES-256-GCM con IV aleatorio por registro. La clave en uso no es extraíble y vive en memoria mientras la bóveda está desbloqueada. Las opciones de PIN, biometría y «recordar en este equipo» guardan la clave envuelta o en el Administrador de credenciales (ver [SECURITY.md](../SECURITY.md)).
 - **Protección adicional de contenido**:
-  - Notas protegidas con PIN o clave adicional.
+  - Notas protegidas: la app pide PIN o clave maestra antes de mostrarlas (no usan una clave distinta).
   - Campos secretos con generador de contraseñas, limpieza automática de portapapeles y códigos TOTP 2FA generados offline.
 - **Rotación de clave maestra y revinculación**:
   - Cambiar la clave maestra cuando hay un proveedor configurado exige sincronizar previamente y detectar cambios remotos concurrentes antes de republicar.
@@ -35,7 +33,7 @@ El motor de sincronización trabaja sobre una interfaz enchufable independiente 
 
 ## Backups y portabilidad
 
-- **Formato `.aonikeep`**: archivo cifrado portable que incluye notas y adjuntos con remapeo de enlaces internos.
+- **Formato `.aonikeep`**: archivo portable (cifrado con contraseña de forma opcional) que incluye notas y adjuntos con remapeo de enlaces internos. No incluye campos secretos, etiquetas, favoritos, archivado, tipo de nota, calendario ni historial.
 - **Backups locales programados (Windows)**: ejecución periódica en carpeta elegida por el usuario a través de `local_backup.rs`.
 - **Importación y exportación**: exportación a Markdown y HTML; importación desde `.aonikeep`, CherryTree (`.ctd`), Joplin (`.jex`) y `.json`.
 
