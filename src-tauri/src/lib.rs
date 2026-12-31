@@ -9,7 +9,7 @@ mod vault_keyring;
 /// La URL es fija: el WebView no puede pedir que se abra ninguna otra.
 #[tauri::command]
 fn open_ideaworks_site() -> Result<(), String> {
-    open::that("https://ideaworks.com.ar/").map_err(|e| e.to_string())
+    open::that("https://ideaworks.com.ar/software/aonikeep/").map_err(|e| e.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

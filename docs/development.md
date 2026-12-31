@@ -48,6 +48,8 @@ Para mantener sincronizados `package.json`, `package-lock.json`, `src-tauri/taur
 npm run version:bump -- patch   # o una versión explícita, ej: 0.1.1
 ```
 
+La etapa que muestra el «Acerca de» (Beta, RC o vacía) es `versionLabel` en `package.json`. El número de versión se mantiene como `X.Y.Z`: el actualizador no entiende sufijos, y un release marcado como *pre-release* en GitHub no le llega.
+
 Pasos para publicar un release compatible con el auto-actualizador verificado con Ed25519:
 
 1. Limpiar los artefactos viejos de `src-tauri/target/release/bundle/` (incluyendo `nsis/` y `msi/`).

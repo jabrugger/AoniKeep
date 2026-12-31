@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { license, version } from '../../../package.json';
+	import { license, version, versionLabel } from '../../../package.json';
 
 	interface Props {
 		onclose: () => void;
@@ -7,7 +7,7 @@
 
 	let { onclose }: Props = $props();
 
-	const SITE_URL = 'https://ideaworks.com.ar/';
+	const SITE_URL = 'https://ideaworks.com.ar/software/aonikeep/';
 
 	let closeBtn: HTMLButtonElement;
 
@@ -43,14 +43,14 @@
 		onclick={(e) => e.stopPropagation()}>
 		<div class="logo" aria-hidden="true">🌲</div>
 		<h2 id="about-title">AoniKeep</h2>
-		<p class="version">Versión {version}</p>
+		<p class="version">Versión {version} {versionLabel}</p>
 		<p>Jorge Andrés Brugger · ideaworks</p>
 		<a
 			href={SITE_URL}
 			target="_blank"
 			rel="noopener noreferrer"
 			onclick={(e) => void handleSiteClick(e)}>
-			ideaworks.com.ar
+			ideaworks.com.ar/software/aonikeep
 		</a>
 		<p class="version">Licencia {license}</p>
 		<button type="button" class="close-btn" bind:this={closeBtn} onclick={onclose}>Cerrar</button>
