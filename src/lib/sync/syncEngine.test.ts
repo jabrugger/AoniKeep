@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
 import { createVaultMeta, verifyAndUnlockVault } from '../crypto/vaultCrypto.js';
 import { VaultDb } from '../storage/vaultDb.js';
+import { VaultStore } from '../stores/vault.svelte.js';
 import type { AttachmentMeta, NodeBody, NodeMeta } from '../types.js';
 import { loadContainerSyncConfig } from './syncConfig.js';
 import { syncVault } from './syncEngine.js';
@@ -832,5 +833,261 @@ describe('syncEngine (E2EE granular sync & conflict resolution)', () => {
 		await remote.putText('nodes/t1.enc', JSON.stringify(forged));
 
 		await expect(syncVault(dbB, keyB, remote, {})).rejects.toThrow(/Integridad remota comprometida/);
+	});
+
+	it('Bug 2a: recreates Conflictos under a new ID after permanent purge (no orphans, no duplicates, even when A and B both conflict offline)', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`croot-purge-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`croot-purge-b-${crypto.randomUUID()}`);
+		const { meta, key: keyA } = await createVaultMeta('croot-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'croot-pass');
+
+		const now = Date.now();
+		for (const [id, title] of [
+			['n1', 'Nota 1'],
+			['n2', 'Nota 2'],
+			['n3', 'Nota 3'],
+		] as const) {
+			await dbA.saveNodeMeta(
+				keyA,
+				{
+					id,
+					parentId: null,
+					order: 0,
+					title,
+					icon: null,
+					color: null,
+					isReadOnly: false,
+					isProtected: false,
+					attachmentIds: [],
+					createdAt: now,
+					updatedAt: now,
+					deletedAt: null,
+					rev: 1,
+				},
+				true,
+			);
+			await dbA.saveNodeBody(keyA, { id, content: 'base', updatedAt: now, rev: 1 }, true);
+		}
+		let sA = await syncVault(dbA, keyA, remote, {});
+		let sB = await syncVault(dbB, keyB, remote, {});
+
+		// Conflict #1 between A and B -> creates conflicts-root
+		await dbA.saveNodeBody(keyA, { id: 'n1', content: 'n1-A', updatedAt: now + 2000, rev: 2 }, true);
+		await dbB.saveNodeBody(keyB, { id: 'n1', content: 'n1-B', updatedAt: now + 1000, rev: 2 }, true);
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+
+		const firstRoot = (await dbB.getAllNodeMeta(keyB)).find((n) => n.title === 'Conflictos' && n.deletedAt === null);
+		expect(firstRoot).toBeDefined();
+		expect(firstRoot!.id).toBe('conflicts-root');
+
+		// B deletes and permanently purges Conflictos + its children, then both sync
+		const bMetas = await dbB.getAllNodeMeta(keyB);
+		for (const n of bMetas) {
+			if (n.id === firstRoot!.id || n.parentId === firstRoot!.id) {
+				await dbB.purgeNodePermanently(n.id, true);
+			}
+		}
+		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+
+		expect((await dbA.getAllNodeMeta(keyA)).some((n) => n.title === 'Conflictos')).toBe(false);
+		expect((await dbB.getAllNodeMeta(keyB)).some((n) => n.title === 'Conflictos')).toBe(false);
+
+		// Conflict #2 on n2 -> both sync
+		await dbA.saveNodeBody(keyA, { id: 'n2', content: 'n2-A', updatedAt: now + 5000, rev: 3 }, true);
+		await dbB.saveNodeBody(keyB, { id: 'n2', content: 'n2-B', updatedAt: now + 4000, rev: 3 }, true);
+		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
+
+		const checkSingleVisibleRoot = async (db: VaultDb, key: CryptoKey, expectedCopies: number) => {
+			const all = await db.getAllNodeMeta(key);
+			const activeRoots = all.filter((n) => n.deletedAt === null && n.parentId === null && n.title === 'Conflictos');
+			expect(activeRoots).toHaveLength(1);
+			expect(activeRoots[0].id).not.toBe('conflicts-root');
+			const copies = all.filter(
+				(n) => n.deletedAt === null && n.id !== activeRoots[0].id && n.title.includes('Conflicto'),
+			);
+			expect(copies.length).toBe(expectedCopies);
+			for (const copy of copies) {
+				expect(copy.parentId).toBe(activeRoots[0].id);
+			}
+		};
+
+		await checkSingleVisibleRoot(dbA, keyA, 1);
+		await checkSingleVisibleRoot(dbB, keyB, 1);
+
+		// Now purge the new Conflictos root again, and make BOTH A and B hit offline conflicts independently
+		const secondRootId = (await dbB.getAllNodeMeta(keyB)).find((n) => n.title === 'Conflictos' && n.deletedAt === null)!.id;
+		for (const n of await dbB.getAllNodeMeta(keyB)) {
+			if (n.id === secondRootId || n.parentId === secondRootId) {
+				await dbB.purgeNodePermanently(n.id, true);
+			}
+		}
+		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+
+		// Simulate both A and B creating a conflict on n3 simultaneously
+		await dbA.saveNodeBody(keyA, { id: 'n3', content: 'n3-A', updatedAt: now + 9000, rev: 4 }, true);
+		await dbB.saveNodeBody(keyB, { id: 'n3', content: 'n3-B', updatedAt: now + 8000, rev: 4 }, true);
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+
+		await checkSingleVisibleRoot(dbA, keyA, 1);
+		await checkSingleVisibleRoot(dbB, keyB, 1);
+	});
+
+	it('Bug 2b: restores a trashed Conflictos folder cleanly without duplicates on new conflict', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`croot-trash-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`croot-trash-b-${crypto.randomUUID()}`);
+		const { meta, key: keyA } = await createVaultMeta('croot-trash-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'croot-trash-pass');
+
+		const now = Date.now();
+		for (const id of ['t1', 't2']) {
+			await dbA.saveNodeMeta(
+				keyA,
+				{
+					id,
+					parentId: null,
+					order: 0,
+					title: `Nota ${id}`,
+					icon: null,
+					color: null,
+					isReadOnly: false,
+					isProtected: false,
+					attachmentIds: [],
+					createdAt: now,
+					updatedAt: now,
+					deletedAt: null,
+					rev: 1,
+				},
+				true,
+			);
+			await dbA.saveNodeBody(keyA, { id, content: 'base', updatedAt: now, rev: 1 }, true);
+		}
+		let sA = await syncVault(dbA, keyA, remote, {});
+		let sB = await syncVault(dbB, keyB, remote, {});
+
+		// Conflict #1 creates Conflictos
+		await dbA.saveNodeBody(keyA, { id: 't1', content: 't1-A', updatedAt: now + 2000, rev: 2 }, true);
+		await dbB.saveNodeBody(keyB, { id: 't1', content: 't1-B', updatedAt: now + 1000, rev: 2 }, true);
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+
+		// Move Conflictos to trash in B (NOT purged) and sync both
+		const rootB = (await dbB.getAllNodeMeta(keyB)).find((n) => n.title === 'Conflictos')!;
+		await dbB.saveNodeMeta(keyB, { ...rootB, deletedAt: now + 3000, updatedAt: now + 3000, rev: rootB.rev + 1 }, true);
+		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+
+		// Conflict #2 on t2 -> Conflictos must be restored (deletedAt === null) with zero duplicates
+		await dbA.saveNodeBody(keyA, { id: 't2', content: 't2-A', updatedAt: now + 5000, rev: 3 }, true);
+		await dbB.saveNodeBody(keyB, { id: 't2', content: 't2-B', updatedAt: now + 4000, rev: 3 }, true);
+		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
+
+		for (const [db, key] of [
+			[dbA, keyA],
+			[dbB, keyB],
+		] as const) {
+			const all = await db.getAllNodeMeta(key);
+			const activeRoots = all.filter((n) => n.deletedAt === null && n.parentId === null && n.title === 'Conflictos');
+			const trashedRoots = all.filter((n) => n.deletedAt !== null && n.title === 'Conflictos');
+			expect(activeRoots).toHaveLength(1);
+			expect(trashedRoots).toHaveLength(0);
+			const t2Copy = all.find((n) => n.deletedAt === null && n.title.includes('t2') && n.title.includes('Conflicto'));
+			expect(t2Copy).toBeDefined();
+			expect(t2Copy!.parentId).toBe(activeRoots[0].id);
+		}
+	});
+
+	it('Bug 2c: repairs already-orphaned conflict copies on VaultStore unlock and propagates on sync', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`croot-repair-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`croot-repair-b-${crypto.randomUUID()}`);
+		const { meta, key: keyA } = await createVaultMeta('croot-repair-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'croot-repair-pass');
+
+		const now = Date.now();
+		// Simulate broken state left by the old bug: conflicts-root is purged, orphan copy still points to it
+		await dbA.saveNodeMeta(
+			keyA,
+			{
+				id: 'conflicts-root',
+				parentId: null,
+				order: 0,
+				title: 'Conflictos',
+				icon: '⚠️',
+				color: '#fbbf24',
+				isReadOnly: false,
+				isProtected: false,
+				attachmentIds: [],
+				createdAt: now,
+				updatedAt: now,
+				deletedAt: now,
+				purged: true,
+				rev: 2,
+			},
+			true,
+		);
+		await dbA.purgeNodePermanently('conflicts-root', true);
+		await dbA.saveNodeMeta(
+			keyA,
+			{
+				id: 'orphan-copy-1',
+				parentId: 'conflicts-root',
+				order: 0,
+				title: 'Nota perdida (Conflicto 31/12/2026)',
+				icon: null,
+				color: null,
+				isReadOnly: false,
+				isProtected: false,
+				attachmentIds: [],
+				createdAt: now + 1000,
+				updatedAt: now + 1000,
+				deletedAt: null,
+				rev: 1,
+			},
+			true,
+		);
+		await dbA.saveNodeBody(keyA, { id: 'orphan-copy-1', content: 'texto-rescatado', updatedAt: now + 1000, rev: 1 }, true);
+
+		// Unlocking VaultStore must immediately repair the orphan into a new visible Conflictos root
+		const storeA = new VaultStore(dbA);
+		await storeA.init();
+		await storeA.unlock('croot-repair-pass');
+
+		const rootsA = storeA.nodes.filter((n) => n.parentId === null && n.title === 'Conflictos');
+		expect(rootsA).toHaveLength(1);
+		expect(rootsA[0].id).not.toBe('conflicts-root');
+		const repairedA = storeA.nodes.find((n) => n.id === 'orphan-copy-1');
+		expect(repairedA).toBeDefined();
+		expect(repairedA!.parentId).toBe(rootsA[0].id);
+
+		// Syncing propagates the repair to device B
+		await storeA.syncWithAdapter(remote, {});
+		await syncVault(dbB, keyB, remote, {});
+
+		const allB = await dbB.getAllNodeMeta(keyB);
+		const rootsB = allB.filter((n) => n.deletedAt === null && n.parentId === null && n.title === 'Conflictos');
+		expect(rootsB).toHaveLength(1);
+		expect(rootsB[0].id).toBe(rootsA[0].id);
+		const repairedB = allB.find((n) => n.id === 'orphan-copy-1');
+		expect(repairedB?.parentId).toBe(rootsB[0].id);
+		expect((await dbB.getNodeBody(keyB, 'orphan-copy-1'))?.content).toBe('texto-rescatado');
 	});
 });

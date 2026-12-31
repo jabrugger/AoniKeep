@@ -35,6 +35,7 @@ import { VaultDb } from '../storage/vaultDb.js';
 import {
 	applyStagedSync as applyStagedSyncEngine,
 	blindSyncLockedVault,
+	repairConflictsHierarchy,
 	syncVault,
 	type BlindSyncResult,
 	type SyncResult,
@@ -634,6 +635,7 @@ export class VaultStore {
 			this.vaultMeta = upgradedMeta;
 		}
 		this.upgradeRequiredError = null;
+		await repairConflictsHierarchy(this.db, key);
 		const [allMetas, allCalendar] = await Promise.all([
 			this.db.getAllNodeMeta(key),
 			this.db.getAllCalendarItems(key),

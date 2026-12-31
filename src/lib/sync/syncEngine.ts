@@ -42,7 +42,38 @@ const CALENDAR_PREFIX = 'calendar/';
 const CALENDAR_SUFFIX = '.enc';
 const CONFLICTS_TITLE = 'Conflictos';
 const CONFLICTS_ROOT_ID = 'conflicts-root';
+const CONFLICTS_ROOT_ID_RE = /^conflicts-root(?:-(\d+))?$/;
 const SYNCTHING_CONFLICT_RE = /^(nodes|blobs|calendar)\/([A-Za-z0-9_-]+)\.sync-conflict-[A-Za-z0-9_-]+\.enc$/;
+
+export function isConflictsRootId(id: string | null | undefined): boolean {
+	return typeof id === 'string' && CONFLICTS_ROOT_ID_RE.test(id);
+}
+
+function getConflictsRootGeneration(id: string): number {
+	const m = CONFLICTS_ROOT_ID_RE.exec(id);
+	if (!m) return 0;
+	return m[1] ? Number(m[1]) : 1;
+}
+
+function conflictsRootIdForGeneration(gen: number): string {
+	return gen <= 1 ? CONFLICTS_ROOT_ID : `${CONFLICTS_ROOT_ID}-${gen}`;
+}
+
+function pickCanonicalConflictsRoot(roots: NodeMeta[]): NodeMeta {
+	return [...roots].sort((a, b) => {
+		const genDiff = getConflictsRootGeneration(b.id) - getConflictsRootGeneration(a.id);
+		if (genDiff !== 0) return genDiff;
+		return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+	})[0];
+}
+
+function isLikelyConflictCopy(node: NodeMeta): boolean {
+	return (
+		isConflictsRootId(node.parentId) ||
+		node.id.startsWith('syncthing-conflict-') ||
+		/\((?:Conflicto |Editada tras eliminaci[oó]n|Remoto )/.test(node.title)
+	);
+}
 
 export function parseSyncthingConflictPath(
 	path: string,
@@ -234,19 +265,53 @@ async function parseAndVerifyRemoteBundle(
 	return bundle;
 }
 
-async function ensureConflictsRoot(db: VaultDb, key: CryptoKey): Promise<NodeMeta> {
-	const allMetas = await db.getAllNodeMeta(key);
-	const existing = allMetas.find(
+type ConflictsRootAction = 'existing' | 'restored' | 'created';
+
+async function ensureConflictsRoot(
+	db: VaultDb,
+	key: CryptoKey,
+	options?: { syncedNodeRevs?: Record<string, number> },
+): Promise<{ root: NodeMeta; action: ConflictsRootAction }> {
+	const [allRaw, allMetas] = await Promise.all([
+		db.getAllRawNodeMetaRecords(),
+		db.getAllNodeMeta(key),
+	]);
+	const existingActive = allMetas.filter(
 		(n) => n.deletedAt === null && n.parentId === null && n.title === CONFLICTS_TITLE,
 	);
-	if (existing) return existing;
+	if (existingActive.length > 0) {
+		return { root: pickCanonicalConflictsRoot(existingActive), action: 'existing' };
+	}
 
 	const now = Date.now();
+	const existingTrashed = allMetas.filter(
+		(n) => n.deletedAt !== null && n.parentId === null && n.title === CONFLICTS_TITLE,
+	);
+	if (existingTrashed.length > 0) {
+		const target = pickCanonicalConflictsRoot(existingTrashed);
+		const restored: NodeMeta = {
+			...target,
+			deletedAt: null,
+			updatedAt: now,
+			rev: Math.max(target.rev, options?.syncedNodeRevs?.[target.id] ?? 0) + 1,
+		};
+		await db.saveNodeMeta(key, restored, true);
+		return { root: restored, action: 'restored' };
+	}
+
+	const usedIds = new Set(allRaw.map((r) => r.id));
+	let gen = 1;
+	let nextId = conflictsRootIdForGeneration(gen);
+	while (usedIds.has(nextId)) {
+		gen++;
+		nextId = conflictsRootIdForGeneration(gen);
+	}
+
 	const roots = allMetas.filter((n) => n.deletedAt === null && n.parentId === null);
 	const maxOrder = roots.reduce((max, n) => Math.max(max, n.order), -1);
 
 	const conflictRoot: NodeMeta = {
-		id: CONFLICTS_ROOT_ID,
+		id: nextId,
 		parentId: null,
 		order: maxOrder + 1,
 		title: CONFLICTS_TITLE,
@@ -272,7 +337,86 @@ async function ensureConflictsRoot(db: VaultDb, key: CryptoKey): Promise<NodeMet
 		db.saveNodeMeta(key, conflictRoot, true),
 		db.saveNodeBody(key, body, true),
 	]);
-	return conflictRoot;
+	return { root: conflictRoot, action: 'created' };
+}
+
+export async function repairConflictsHierarchy(
+	db: VaultDb,
+	key: CryptoKey,
+	options?: { syncedNodeRevs?: Record<string, number> },
+): Promise<{
+	touchedRoot: { id: string; action: ConflictsRootAction } | null;
+	repairedIds: string[];
+	purgedDuplicateIds: string[];
+}> {
+	const allMetas = await db.getAllNodeMeta(key);
+	const activeById = new Map<string, NodeMeta>();
+	for (const n of allMetas) {
+		if (n.deletedAt === null) activeById.set(n.id, n);
+	}
+
+	const activeConflictRoots = allMetas.filter(
+		(n) => n.deletedAt === null && n.parentId === null && n.title === CONFLICTS_TITLE,
+	);
+	const duplicateRootIds = new Set<string>();
+	let canonical: NodeMeta | null = null;
+	let touchedRoot: { id: string; action: ConflictsRootAction } | null = null;
+	const repairedIds: string[] = [];
+	const purgedDuplicateIds: string[] = [];
+
+	if (activeConflictRoots.length > 1) {
+		canonical = pickCanonicalConflictsRoot(activeConflictRoots);
+		for (const root of activeConflictRoots) {
+			if (root.id !== canonical.id) duplicateRootIds.add(root.id);
+		}
+	}
+
+	const orphans = allMetas.filter(
+		(n) =>
+			n.deletedAt === null &&
+			n.parentId !== null &&
+			!duplicateRootIds.has(n.parentId) &&
+			!activeById.has(n.parentId) &&
+			isLikelyConflictCopy(n),
+	);
+
+	if (duplicateRootIds.size === 0 && orphans.length === 0) {
+		return { touchedRoot: null, repairedIds: [], purgedDuplicateIds: [] };
+	}
+
+	if (!canonical) {
+		const ensured = await ensureConflictsRoot(db, key, options);
+		canonical = ensured.root;
+		touchedRoot = { id: ensured.root.id, action: ensured.action };
+	}
+
+	const now = Date.now();
+	const updates: NodeMeta[] = [];
+	for (const n of allMetas) {
+		if (n.id === canonical.id || duplicateRootIds.has(n.id)) continue;
+		const underDuplicate = n.parentId !== null && duplicateRootIds.has(n.parentId);
+		const isOrphan = orphans.some((o) => o.id === n.id);
+		if (underDuplicate || isOrphan) {
+			updates.push({
+				...n,
+				parentId: canonical.id,
+				updatedAt: now,
+				rev: Math.max(n.rev, options?.syncedNodeRevs?.[n.id] ?? 0) + 1,
+			});
+			repairedIds.push(n.id);
+		}
+	}
+
+	if (updates.length > 0) {
+		await db.saveNodeMetaBatch(key, updates, true);
+	}
+
+	for (const dupId of duplicateRootIds) {
+		await db.purgeNodePermanently(dupId, true);
+		purgedDuplicateIds.push(dupId);
+	}
+
+	return { touchedRoot, repairedIds, purgedDuplicateIds };
 }
 
 export interface SyncVaultOptions {
@@ -308,11 +452,18 @@ async function createConflictCopyInDb(
 	loserBody: NodeBody | null,
 	suffixLabel: string,
 	rescueLocalAttachmentsFromNodeId?: string,
-	onCreated?: (id: string, writeId?: string) => Promise<void>,
+	onCreated?: (
+		id: string,
+		writeId?: string,
+		meta?: { isRoot: boolean; rootAction?: ConflictsRootAction },
+	) => Promise<void>,
 	deterministicId?: string,
 	deterministicWriteId?: string,
+	syncedNodeRevs?: Record<string, number>,
 ): Promise<boolean> {
-	const conflictsRoot = await ensureConflictsRoot(db, key);
+	const { root: conflictsRoot, action: rootAction } = await ensureConflictsRoot(db, key, {
+		syncedNodeRevs,
+	});
 	const conflictCopyId = deterministicId ?? globalThis.crypto.randomUUID();
 	if (deterministicId && (await db.getRawNodeMetaRecord(deterministicId))) {
 		return false;
@@ -388,8 +539,12 @@ async function createConflictCopyInDb(
 		db.saveNodeBody(key, conflictCopyBody, true),
 	]);
 	if (onCreated) {
-		await onCreated(conflictsRoot.id, conflictsRoot.id === CONFLICTS_ROOT_ID ? `root:${CONFLICTS_ROOT_ID}` : undefined);
-		await onCreated(conflictCopyId, deterministicWriteId);
+		await onCreated(
+			conflictsRoot.id,
+			isConflictsRootId(conflictsRoot.id) ? `root:${conflictsRoot.id}` : undefined,
+			{ isRoot: true, rootAction },
+		);
+		await onCreated(conflictCopyId, deterministicWriteId, { isRoot: false });
 	}
 	return true;
 }
@@ -1130,6 +1285,48 @@ export async function syncVault(
 		options?.onNodePulled?.(bundle.id);
 	};
 
+	const pushConflictsRoot = async (
+		rootId: string,
+		action: ConflictsRootAction,
+		writeId?: string,
+	): Promise<void> => {
+		if (action === 'restored') {
+			await pushLocalNode(rootId, undefined, undefined, writeId);
+			remoteNodeFiles.set(rootId, { path: nodePath(rootId), updatedAt: Date.now() });
+			return;
+		}
+		if (action === 'created') {
+			const outcome = await pushLocalNode(rootId, undefined, null, writeId);
+			if (outcome === 'pushed') {
+				remoteNodeFiles.set(rootId, { path: nodePath(rootId), updatedAt: Date.now() });
+				return;
+			}
+			const existingRaw = await adapter.getText(nodePath(rootId));
+			if (existingRaw) {
+				const existingBundle = await parseAndVerifyRemoteBundle(key, rootId, existingRaw);
+				if (existingBundle.purged || existingBundle.deleted) {
+					await pushLocalNode(
+						rootId,
+						Math.max(existingBundle.rev, syncedNodeRevs[rootId] ?? 0) + 1,
+						undefined,
+						writeId,
+					);
+				} else {
+					syncedNodeRevs[rootId] = Math.max(syncedNodeRevs[rootId] ?? 0, existingBundle.rev);
+					if (existingBundle.writeId) syncedNodeWriteIds[rootId] = existingBundle.writeId;
+				}
+				remoteNodeFiles.set(rootId, { path: nodePath(rootId), updatedAt: existingBundle.updatedAt });
+			}
+			return;
+		}
+		if (!remoteNodeFiles.has(rootId)) {
+			const outcome = await pushLocalNode(rootId, undefined, null, writeId);
+			if (outcome === 'pushed') {
+				remoteNodeFiles.set(rootId, { path: nodePath(rootId), updatedAt: Date.now() });
+			}
+		}
+	};
+
 	const createConflictCopy = async (
 		loserMeta: NodeMeta,
 		loserBody: NodeBody | null,
@@ -1146,10 +1343,9 @@ export async function syncVault(
 			loserBody,
 			suffixLabel,
 			rescueLocalAttachmentsFromNodeId,
-			async (createdId, writeId) => {
-				if (createdId === CONFLICTS_ROOT_ID) {
-					if (remoteNodeFiles.has(CONFLICTS_ROOT_ID)) return;
-					await pushLocalNode(createdId, undefined, null, writeId);
+			async (createdId, writeId, meta) => {
+				if (meta?.isRoot && meta.rootAction) {
+					await pushConflictsRoot(createdId, meta.rootAction, writeId);
 					return;
 				}
 				if (deterministicId && createdId === deterministicId) {
@@ -1161,6 +1357,7 @@ export async function syncVault(
 			},
 			deterministicId,
 			deterministicWriteId,
+			syncedNodeRevs,
 		);
 	};
 
@@ -1170,8 +1367,15 @@ export async function syncVault(
 		summary.skippedFiles = [...(summary.skippedFiles ?? []), path];
 	};
 
+	// Reconcile conflicts-root* nodes FIRST so remote purges/trashes take effect before creating new copies!
+	const orderedNodeIds = Array.from(allNodeIds).sort((a, b) => {
+		const aRoot = isConflictsRootId(a) ? 0 : 1;
+		const bRoot = isConflictsRootId(b) ? 0 : 1;
+		return aRoot - bRoot;
+	});
+
 	// 4. Reconcile every node
-	for (const id of allNodeIds) {
+	for (const id of orderedNodeIds) {
 		const localMetaRec = localMetaMap.get(id);
 		const localBodyRec =
 			localMetaRec && !localMetaRec.purged ? await db.getRawNodeBodyRecord(id) : undefined;
@@ -1781,6 +1985,19 @@ export async function syncVault(
 		}
 	}
 
+	// Repair any orphaned conflict copies or duplicate Conflictos folders and push repairs immediately
+	const hierarchyRepair = await repairConflictsHierarchy(db, key, { syncedNodeRevs });
+	if (hierarchyRepair.touchedRoot) {
+		const { id, action } = hierarchyRepair.touchedRoot;
+		await pushConflictsRoot(id, action, isConflictsRootId(id) ? `root:${id}` : undefined);
+	}
+	for (const repairedId of hierarchyRepair.repairedIds) {
+		await pushLocalNode(repairedId);
+	}
+	for (const dupId of hierarchyRepair.purgedDuplicateIds) {
+		await pushLocalNode(dupId);
+	}
+
 	// Do NOT blindly overwrite syncedFileEtags via a trailing listFiles() call:
 	// another device could have modified a different file concurrently, and recording
 	// its new ETag without downloading it would cause us to skip that change forever.
@@ -1931,7 +2148,15 @@ export async function applyStagedSync(
 		timestamp: Date.now(),
 	};
 
-	const stagedNodes = staged.filter((s) => s.path.startsWith(NODE_PREFIX) && s.path.endsWith(NODE_SUFFIX));
+	const stagedNodes = staged
+		.filter((s) => s.path.startsWith(NODE_PREFIX) && s.path.endsWith(NODE_SUFFIX))
+		.sort((a, b) => {
+			const aId = parseIdFromPath(a.path, NODE_PREFIX, NODE_SUFFIX);
+			const bId = parseIdFromPath(b.path, NODE_PREFIX, NODE_SUFFIX);
+			const aRoot = isConflictsRootId(aId) ? 0 : 1;
+			const bRoot = isConflictsRootId(bId) ? 0 : 1;
+			return aRoot - bRoot;
+		});
 	const stagedBlobs = staged.filter((s) => s.path.startsWith(BLOB_PREFIX) && s.path.endsWith(BLOB_SUFFIX));
 	const stagedCal = staged.filter((s) => s.path.startsWith(CALENDAR_PREFIX) && s.path.endsWith(CALENDAR_SUFFIX));
 
@@ -2153,6 +2378,8 @@ export async function applyStagedSync(
 		}
 		await db.deleteStagedRemoteFile(rec.path);
 	}
+
+	await repairConflictsHierarchy(db, key, { syncedNodeRevs });
 
 	// 2. Apply staged attachment blobs
 	for (const rec of stagedBlobs) {
