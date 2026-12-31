@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { version } from '../../../package.json';
+	import { license, version } from '../../../package.json';
 
 	interface Props {
 		onclose: () => void;
@@ -52,6 +52,7 @@
 			onclick={(e) => void handleSiteClick(e)}>
 			ideaworks.com.ar
 		</a>
+		<p class="version">Licencia {license}</p>
 		<button type="button" class="close-btn" bind:this={closeBtn} onclick={onclose}>Cerrar</button>
 	</div>
 </div>
