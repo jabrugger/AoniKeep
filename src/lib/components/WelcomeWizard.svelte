@@ -18,6 +18,12 @@
 	import { pickLocalSyncFolder } from '../sync/localFolderAdapter.js';
 	import type { GoogleDriveSpace, SyncProvider } from '../sync/types.js';
 
+	interface Props {
+		onopenabout: () => void;
+	}
+
+	let { onopenabout }: Props = $props();
+
 	type Step = 'choose' | 'create' | 'drive' | 'import';
 
 	const ICONS = ['🌲', '💼', '🏠', '📚', '💻', '💰', '🔐', '🎯'];
@@ -528,6 +534,8 @@
 				</button>
 			</form>
 		{/if}
+
+		<button type="button" class="about-link" onclick={onopenabout}>Acerca de AoniKeep</button>
 	</section>
 </main>
 
@@ -550,6 +558,17 @@
 		border-radius: 16px;
 		padding: 28px;
 		box-shadow: var(--shadow-md);
+	}
+
+	.about-link {
+		display: block;
+		margin: 18px auto 0;
+		border: none;
+		background: transparent;
+		color: var(--fg-secondary);
+		font-size: 0.8rem;
+		text-decoration: underline;
+		cursor: pointer;
 	}
 
 	.wizard-header {

@@ -22,6 +22,7 @@
 	import TemplatesAndCaptureModal from '../lib/components/TemplatesAndCaptureModal.svelte';
 	import TreeSidebar from '../lib/components/TreeSidebar.svelte';
 	import UpdateDialog from '../lib/components/UpdateDialog.svelte';
+	import AboutDialog from '../lib/components/AboutDialog.svelte';
 	import VaultLockScreen from '../lib/components/VaultLockScreen.svelte';
 	import WelcomeWizard from '../lib/components/WelcomeWizard.svelte';
 	import WysiwygEditor from '../lib/components/WysiwygEditor.svelte';
@@ -44,6 +45,7 @@
 	import type { AttachmentMeta, NodeMeta } from '../lib/types.js';
 
 	let mobileSidebarOpen = $state(false);
+	let aboutOpen = $state(false);
 	let globalSearchOpen = $state(false);
 	let quickJumpOpen = $state(false);
 	let containerManagerOpen = $state(false);
@@ -620,11 +622,12 @@
 	{#if !containers.ready}
 		<div class="loading-screen">Cargando AoniKeep…</div>
 	{:else if containers.containers.length === 0}
-		<WelcomeWizard />
+		<WelcomeWizard onopenabout={() => (aboutOpen = true)} />
 	{:else}
 		{#if !focusMode}
 			<ContainerTabBar
 				onbeforechange={flushPendingSave}
+				onopenabout={() => (aboutOpen = true)}
 				onopennotifications={() => (notificationsOpen = true)}
 				onopenmanager={() => {
 					flushPendingSave();
@@ -1117,6 +1120,10 @@
 	{/if}
 
 	<UpdateDialog onbeforeexit={flushPendingSave} />
+
+	{#if aboutOpen}
+		<AboutDialog onclose={() => (aboutOpen = false)} />
+	{/if}
 </div>
 
 <style>

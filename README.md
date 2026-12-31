@@ -33,3 +33,6 @@ npm run checksums # Genera SHA256SUMS.txt y lo firma con Ed25519 (SHA256SUMS.txt
 - **Notificaciones Web con app cerrada (pendiente)**: cron / micro-backend opcional para enviar avisos genéricos por mail (sin contenido en texto plano, preservando E2EE) cuando la versión Web está cerrada.
 - **Integración opcional con Google Calendar externo (pendiente)**: evaluar sincronización con cuenta externa de Google Calendar además del calendario interno E2EE.
 
+## Licencia
+
+[MIT](LICENSE) © Jorge Andrés Brugger
