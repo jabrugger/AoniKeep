@@ -8,9 +8,10 @@
 		onbeforechange?: () => Promise<void> | void;
 		onopenmanager: () => void;
 		onopennotifications: () => void;
+		onopenabout: () => void;
 	}
 
-	let { onbeforechange, onopenmanager, onopennotifications }: Props = $props();
+	let { onbeforechange, onopenmanager, onopennotifications, onopenabout }: Props = $props();
 
 	function themeIcon() {
 		if (theme.mode === 'dark') return '🌙';
@@ -119,6 +120,14 @@
 			aria-label="Buscar actualizaciones"
 			onclick={() => void updateStore.openDialog()}>
 			{updateStore.hasBadge ? '⬆️ Nueva' : '⬆️'}
+		</button>
+		<button
+			type="button"
+			class="app-btn"
+			title="Acerca de AoniKeep"
+			aria-label="Acerca de AoniKeep"
+			onclick={onopenabout}>
+			ℹ️
 		</button>
 	</div>
 </div>
