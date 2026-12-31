@@ -10,7 +10,7 @@ export type UpdatePhase =
 	| 'error';
 
 const AUTO_CHECK_KEY = 'aonikeep-auto-update-check';
-const APP_VERSION = '0.1.2';
+const APP_VERSION = '0.1.3';
 const RELEASES_URL = 'https://github.com/jabrugger/AoniKeep/releases';
 
 function isTauriRuntime(): boolean {

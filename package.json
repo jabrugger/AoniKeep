@@ -1,6 +1,6 @@
 {
   "name": "aonikeep",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Offline-first E2EE hierarchical note app inspired by CherryTree, Standard Notes and Joplin",
   "type": "module",
   "scripts": {
