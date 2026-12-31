@@ -10,6 +10,7 @@
 	const SITE_URL = 'https://ideaworks.com.ar/software/aonikeep/';
 
 	let closeBtn: HTMLButtonElement;
+	let openError = $state(false);
 
 	$effect(() => {
 		const previous = document.activeElement as HTMLElement | null;
@@ -21,8 +22,13 @@
 		// En escritorio el WebView no abre enlaces externos: lo hace el navegador del sistema.
 		if (!('__TAURI_INTERNALS__' in window)) return;
 		e.preventDefault();
-		const { invoke } = await import('@tauri-apps/api/core');
-		await invoke('open_ideaworks_site');
+		openError = false;
+		try {
+			const { invoke } = await import('@tauri-apps/api/core');
+			await invoke('open_ideaworks_site');
+		} catch {
+			openError = true;
+		}
 	}
 </script>
 
@@ -52,6 +58,9 @@
 			onclick={(e) => void handleSiteClick(e)}>
 			ideaworks.com.ar/software/aonikeep
 		</a>
+		{#if openError}
+			<p class="error" role="alert">No se pudo abrir el navegador. Copiá esta dirección: {SITE_URL}</p>
+		{/if}
 		<p class="version">Licencia {license}</p>
 		<button type="button" class="close-btn" bind:this={closeBtn} onclick={onclose}>Cerrar</button>
 	</div>
@@ -104,6 +113,13 @@
 	.version {
 		color: var(--fg-secondary);
 		font-size: 0.82rem;
+	}
+
+	.error {
+		color: var(--danger, #dc2626);
+		font-size: 0.82rem;
+		overflow-wrap: anywhere;
+		user-select: text;
 	}
 
 	a {
