@@ -1,11 +1,11 @@
 import 'fake-indexeddb/auto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createVaultMeta, verifyAndUnlockVault } from '../crypto/vaultCrypto.js';
 import { VaultDb } from '../storage/vaultDb.js';
 import { VaultStore } from '../stores/vault.svelte.js';
 import type { AttachmentMeta, NodeBody, NodeMeta } from '../types.js';
 import { loadContainerSyncConfig } from './syncConfig.js';
-import { syncVault } from './syncEngine.js';
+import { repairConflictsHierarchy, syncVault } from './syncEngine.js';
 import type { RemoteFileMeta, SyncAdapter } from './types.js';
 
 class InMemorySyncAdapter implements SyncAdapter {
@@ -1089,5 +1089,295 @@ describe('syncEngine (E2EE granular sync & conflict resolution)', () => {
 		const repairedB = allB.find((n) => n.id === 'orphan-copy-1');
 		expect(repairedB?.parentId).toBe(rootsB[0].id);
 		expect((await dbB.getNodeBody(keyB, 'orphan-copy-1'))?.content).toBe('texto-rescatado');
+	});
+
+	it('never deletes or purges two user root notes titled "Conflictos" across lock/unlock and two-device sync', async () => {
+		const origCreateObjectURL = URL.createObjectURL;
+		const origRevokeObjectURL = URL.revokeObjectURL;
+		URL.createObjectURL = vi.fn(() => `blob:mock-${crypto.randomUUID()}`);
+		URL.revokeObjectURL = vi.fn();
+		try {
+			const remote = new InMemorySyncAdapter();
+			const dbA = new VaultDb(`user-conf-a-${crypto.randomUUID()}`);
+			const storeA = new VaultStore(dbA);
+			await storeA.createVault('user-conf-pass');
+
+			const noteA = await storeA.createNode(null, 'Nota A', { initialContent: 'texto-A' });
+			const noteB = await storeA.createNode(null, 'Nota B', { initialContent: 'texto-B' });
+			await storeA.selectNode(noteB.id);
+			const attB = await storeA.addAttachment(
+				noteB.id,
+				new File(['bytes-adjunto-B'], 'notaB.txt', { type: 'text/plain' }),
+			);
+			await storeA.updateNodeMeta(noteB.id, { title: 'Conflictos' });
+			await storeA.updateNodeMeta(noteA.id, { title: 'Conflictos' });
+			await storeA.waitForPendingWrites();
+
+			storeA.lock();
+			await storeA.unlock('user-conf-pass');
+
+			const rawA = await dbA.getRawNodeMetaRecord(noteA.id);
+			const rawB = await dbA.getRawNodeMetaRecord(noteB.id);
+			expect(rawA?.purged).toBeFalsy();
+			expect(rawB?.purged).toBeFalsy();
+			expect(storeA.nodes.some((n) => n.id === noteA.id)).toBe(true);
+			expect(storeA.nodes.some((n) => n.id === noteB.id)).toBe(true);
+			expect(await storeA.getNodeBodyText(noteA.id)).toBe('texto-A');
+			expect(await storeA.getNodeBodyText(noteB.id)).toBe('texto-B');
+			await storeA.selectNode(noteB.id);
+			expect(storeA.selectedAttachments.map((a) => a.id)).toContain(attB.id);
+
+			// Sync to a second device and confirm neither note is deleted/purged on either side
+			const sA1 = await storeA.syncWithAdapter(remote, {});
+			const dbB = new VaultDb(`user-conf-b-${crypto.randomUUID()}`);
+			const storeB = new VaultStore(dbB);
+			await storeB.importRemoteVaultMeta((await dbA.getVaultMeta())!);
+			await storeB.unlock('user-conf-pass');
+			await storeB.syncWithAdapter(remote, {});
+
+			storeB.lock();
+			await storeB.unlock('user-conf-pass');
+			await storeB.syncWithAdapter(remote, {});
+			await storeA.syncWithAdapter(remote, sA1.syncedNodeRevs, sA1.syncedFileEtags);
+
+			for (const store of [storeA, storeB]) {
+				expect(store.nodes.some((n) => n.id === noteA.id)).toBe(true);
+				expect(store.nodes.some((n) => n.id === noteB.id)).toBe(true);
+				expect(await store.getNodeBodyText(noteA.id)).toBe('texto-A');
+				expect(await store.getNodeBodyText(noteB.id)).toBe('texto-B');
+				await store.selectNode(noteB.id);
+				expect(store.selectedAttachments.map((a) => a.id)).toContain(attB.id);
+			}
+		} finally {
+			URL.createObjectURL = origCreateObjectURL;
+			URL.revokeObjectURL = origRevokeObjectURL;
+		}
+	});
+
+	it('ensureConflictsRoot never adopts an active or trashed user note titled "Conflictos"', async () => {
+		const remote = new InMemorySyncAdapter();
+		const dbA = new VaultDb(`adopt-a-${crypto.randomUUID()}`);
+		const dbB = new VaultDb(`adopt-b-${crypto.randomUUID()}`);
+		const { meta, key: keyA } = await createVaultMeta('adopt-pass', { iterations: 1000 });
+		await dbA.putVaultMeta(meta);
+		await dbB.putVaultMeta(meta);
+		const keyB = await verifyAndUnlockVault(meta, 'adopt-pass');
+
+		const now = Date.now();
+		await dbA.saveNodeMeta(
+			keyA,
+			{
+				id: 'user-active-conf',
+				parentId: null,
+				order: 0,
+				title: 'Conflictos',
+				icon: null,
+				color: null,
+				isReadOnly: false,
+				isProtected: false,
+				attachmentIds: [],
+				createdAt: now,
+				updatedAt: now,
+				deletedAt: null,
+				rev: 1,
+			},
+			true,
+		);
+		await dbA.saveNodeBody(keyA, { id: 'user-active-conf', content: 'mi nota activa', updatedAt: now, rev: 1 }, true);
+
+		await dbA.saveNodeMeta(
+			keyA,
+			{
+				id: 'user-trashed-conf',
+				parentId: null,
+				order: 1,
+				title: 'Conflictos',
+				icon: null,
+				color: null,
+				isReadOnly: false,
+				isProtected: false,
+				attachmentIds: [],
+				createdAt: now,
+				updatedAt: now,
+				deletedAt: now,
+				rev: 2,
+			},
+			true,
+		);
+		await dbA.saveNodeBody(keyA, { id: 'user-trashed-conf', content: 'mi nota en papelera', updatedAt: now, rev: 2 }, true);
+
+		await dbA.saveNodeMeta(
+			keyA,
+			{
+				id: 'shared-note',
+				parentId: null,
+				order: 2,
+				title: 'Compartida',
+				icon: null,
+				color: null,
+				isReadOnly: false,
+				isProtected: false,
+				attachmentIds: [],
+				createdAt: now,
+				updatedAt: now,
+				deletedAt: null,
+				rev: 1,
+			},
+			true,
+		);
+		await dbA.saveNodeBody(keyA, { id: 'shared-note', content: 'base', updatedAt: now, rev: 1 }, true);
+
+		let sA = await syncVault(dbA, keyA, remote, {});
+		let sB = await syncVault(dbB, keyB, remote, {});
+
+		// Create a real conflict on shared-note
+		await dbA.saveNodeBody(keyA, { id: 'shared-note', content: 'edit-A', updatedAt: now + 3000, rev: 2 }, true);
+		await dbB.saveNodeBody(keyB, { id: 'shared-note', content: 'edit-B', updatedAt: now + 2000, rev: 2 }, true);
+		sA = await syncVault(dbA, keyA, remote, sA.syncedNodeRevs, { prevSyncedEtags: sA.syncedFileEtags });
+		sB = await syncVault(dbB, keyB, remote, sB.syncedNodeRevs, { prevSyncedEtags: sB.syncedFileEtags });
+
+		const allB = await dbB.getAllNodeMeta(keyB);
+		const conflictCopy = allB.find((n) => n.title.includes('Compartida') && n.title.includes('Conflicto'));
+		expect(conflictCopy).toBeDefined();
+		expect(conflictCopy!.parentId).toBe('conflicts-root');
+
+		// User active and trashed notes must be completely untouched
+		const userActive = allB.find((n) => n.id === 'user-active-conf');
+		const userTrashed = allB.find((n) => n.id === 'user-trashed-conf');
+		expect(userActive?.deletedAt).toBeNull();
+		expect((await dbB.getNodeBody(keyB, 'user-active-conf'))?.content).toBe('mi nota activa');
+		expect(userTrashed?.deletedAt).not.toBeNull();
+		expect((await dbB.getNodeBody(keyB, 'user-trashed-conf'))?.content).toBe('mi nota en papelera');
+	});
+
+	it('repairConflictsHierarchy never purges duplicate system roots and preserves any with user text, attachments, or secrets', async () => {
+		const defaultBody =
+			'Esta rama guarda automáticamente copias de notas cuando se detectan ediciones simultáneas offline en distintos dispositivos, para que nunca pierdas información.';
+
+		const makePair = async (prefix: string) => {
+			const db = new VaultDb(`${prefix}-${crypto.randomUUID()}`);
+			const { meta, key } = await createVaultMeta('dup-pass', { iterations: 1000 });
+			await db.putVaultMeta(meta);
+			const now = Date.now();
+			const rootMeta = (id: string, order: number, attachmentIds: string[] = []): NodeMeta => ({
+				id,
+				parentId: null,
+				order,
+				title: 'Conflictos',
+				icon: '⚠️',
+				color: '#fbbf24',
+				isReadOnly: false,
+				isProtected: false,
+				attachmentIds,
+				createdAt: now,
+				updatedAt: now,
+				deletedAt: null,
+				rev: 1,
+			});
+			await db.saveNodeMeta(key, rootMeta('conflicts-root-2', 1), true);
+			await db.saveNodeBody(key, { id: 'conflicts-root-2', content: defaultBody, updatedAt: now, rev: 1 }, true);
+			await db.saveNodeMeta(
+				key,
+				{
+					id: 'child-1',
+					parentId: 'conflicts-root',
+					order: 0,
+					title: 'Copia 1 (Conflicto 31/12/2026)',
+					icon: null,
+					color: null,
+					isReadOnly: false,
+					isProtected: false,
+					attachmentIds: [],
+					createdAt: now,
+					updatedAt: now,
+					deletedAt: null,
+					rev: 1,
+				},
+				true,
+			);
+			await db.saveNodeBody(key, { id: 'child-1', content: 'copia', updatedAt: now, rev: 1 }, true);
+			return { db, key, now, rootMeta };
+		};
+
+		// i) Custom text on conflicts-root -> child moved, conflicts-root conserved active, 2nd run is no-op
+		{
+			const { db, key, now, rootMeta } = await makePair('dup-text');
+			await db.saveNodeMeta(key, rootMeta('conflicts-root', 0), true);
+			await db.saveNodeBody(key, { id: 'conflicts-root', content: 'notas propias', updatedAt: now, rev: 1 }, true);
+
+			await repairConflictsHierarchy(db, key);
+			expect((await db.getRawNodeMetaRecord('conflicts-root'))?.purged).toBeFalsy();
+			const metas = await db.getAllNodeMeta(key);
+			expect(metas.find((n) => n.id === 'child-1')?.parentId).toBe('conflicts-root-2');
+			expect(metas.find((n) => n.id === 'conflicts-root')?.deletedAt).toBeNull();
+			expect((await db.getNodeBody(key, 'conflicts-root'))?.content).toBe('notas propias');
+
+			const second = await repairConflictsHierarchy(db, key);
+			expect(second.repairedIds).toHaveLength(0);
+			expect(second.touchedRoot).toBeNull();
+		}
+
+		// ii) Attachment on conflicts-root -> child moved, conflicts-root conserved active with attachment
+		{
+			const { db, key, now, rootMeta } = await makePair('dup-att');
+			const attMeta: AttachmentMeta = {
+				id: 'att-dup',
+				nodeId: 'conflicts-root',
+				name: 'evidencia.txt',
+				mimeType: 'text/plain',
+				size: 3,
+				sha256: 'abc',
+				createdAt: now,
+			};
+			await db.saveNodeMeta(key, rootMeta('conflicts-root', 0, ['att-dup']), true);
+			await db.saveNodeBody(key, { id: 'conflicts-root', content: defaultBody, updatedAt: now, rev: 1 }, true);
+			await db.saveAttachment(key, attMeta, new Uint8Array([1, 2, 3]), true);
+
+			await repairConflictsHierarchy(db, key);
+			expect((await db.getRawNodeMetaRecord('conflicts-root'))?.purged).toBeFalsy();
+			const metas = await db.getAllNodeMeta(key);
+			expect(metas.find((n) => n.id === 'child-1')?.parentId).toBe('conflicts-root-2');
+			expect(metas.find((n) => n.id === 'conflicts-root')?.deletedAt).toBeNull();
+			expect(await db.getAttachment(key, 'att-dup')).not.toBeNull();
+		}
+
+		// iii) Secret field on conflicts-root -> child moved, conflicts-root conserved active with secret
+		{
+			const { db, key, now, rootMeta } = await makePair('dup-sec');
+			await db.saveNodeMeta(key, rootMeta('conflicts-root', 0), true);
+			await db.saveNodeBody(
+				key,
+				{
+					id: 'conflicts-root',
+					content: defaultBody,
+					secrets: [{ id: 's1', label: 'API', kind: 'password', value: 'shhh' }],
+					updatedAt: now,
+					rev: 1,
+				},
+				true,
+			);
+
+			await repairConflictsHierarchy(db, key);
+			expect((await db.getRawNodeMetaRecord('conflicts-root'))?.purged).toBeFalsy();
+			const metas = await db.getAllNodeMeta(key);
+			expect(metas.find((n) => n.id === 'child-1')?.parentId).toBe('conflicts-root-2');
+			expect(metas.find((n) => n.id === 'conflicts-root')?.deletedAt).toBeNull();
+			expect((await db.getNodeBody(key, 'conflicts-root'))?.secrets?.[0].value).toBe('shhh');
+		}
+
+		// iv) Default unmodified body with no attachments/secrets -> child moved, conflicts-root soft-deleted (NEVER purged)
+		{
+			const { db, key, now, rootMeta } = await makePair('dup-empty');
+			await db.saveNodeMeta(key, rootMeta('conflicts-root', 0), true);
+			await db.saveNodeBody(key, { id: 'conflicts-root', content: defaultBody, updatedAt: now, rev: 1 }, true);
+
+			await repairConflictsHierarchy(db, key);
+			const rawDup = await db.getRawNodeMetaRecord('conflicts-root');
+			expect(rawDup?.purged).toBeFalsy();
+			expect(rawDup?.deleted).toBe(true);
+			const metas = await db.getAllNodeMeta(key);
+			expect(metas.find((n) => n.id === 'child-1')?.parentId).toBe('conflicts-root-2');
+			expect(metas.find((n) => n.id === 'conflicts-root')?.deletedAt).not.toBeNull();
+		}
 	});
 });

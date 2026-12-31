@@ -41,6 +41,8 @@ const BLOB_SUFFIX = '.enc';
 const CALENDAR_PREFIX = 'calendar/';
 const CALENDAR_SUFFIX = '.enc';
 const CONFLICTS_TITLE = 'Conflictos';
+const CONFLICTS_DEFAULT_BODY =
+	'Esta rama guarda automáticamente copias de notas cuando se detectan ediciones simultáneas offline en distintos dispositivos, para que nunca pierdas información.';
 const CONFLICTS_ROOT_ID = 'conflicts-root';
 const CONFLICTS_ROOT_ID_RE = /^conflicts-root(?:-(\d+))?$/;
 const SYNCTHING_CONFLICT_RE = /^(nodes|blobs|calendar)\/([A-Za-z0-9_-]+)\.sync-conflict-[A-Za-z0-9_-]+\.enc$/;
@@ -277,20 +279,22 @@ async function ensureConflictsRoot(
 		db.getAllNodeMeta(key),
 	]);
 	const existingActive = allMetas.filter(
-		(n) => n.deletedAt === null && n.parentId === null && n.title === CONFLICTS_TITLE,
+		(n) => n.deletedAt === null && isConflictsRootId(n.id),
 	);
 	if (existingActive.length > 0) {
 		return { root: pickCanonicalConflictsRoot(existingActive), action: 'existing' };
 	}
 
+	const activeById = new Set(allMetas.filter((n) => n.deletedAt === null).map((n) => n.id));
 	const now = Date.now();
 	const existingTrashed = allMetas.filter(
-		(n) => n.deletedAt !== null && n.parentId === null && n.title === CONFLICTS_TITLE,
+		(n) => n.deletedAt !== null && isConflictsRootId(n.id),
 	);
 	if (existingTrashed.length > 0) {
 		const target = pickCanonicalConflictsRoot(existingTrashed);
 		const restored: NodeMeta = {
 			...target,
+			parentId: target.parentId && activeById.has(target.parentId) ? target.parentId : null,
 			deletedAt: null,
 			updatedAt: now,
 			rev: Math.max(target.rev, options?.syncedNodeRevs?.[target.id] ?? 0) + 1,
@@ -327,8 +331,7 @@ async function ensureConflictsRoot(
 	};
 	const body: NodeBody = {
 		id: conflictRoot.id,
-		content:
-			'Esta rama guarda automáticamente copias de notas cuando se detectan ediciones simultáneas offline en distintos dispositivos, para que nunca pierdas información.',
+		content: CONFLICTS_DEFAULT_BODY,
 		updatedAt: now,
 		rev: 1,
 	};
@@ -347,7 +350,6 @@ export async function repairConflictsHierarchy(
 ): Promise<{
 	touchedRoot: { id: string; action: ConflictsRootAction } | null;
 	repairedIds: string[];
-	purgedDuplicateIds: string[];
 }> {
 	const allMetas = await db.getAllNodeMeta(key);
 	const activeById = new Map<string, NodeMeta>();
@@ -356,18 +358,21 @@ export async function repairConflictsHierarchy(
 	}
 
 	const activeConflictRoots = allMetas.filter(
-		(n) => n.deletedAt === null && n.parentId === null && n.title === CONFLICTS_TITLE,
+		(n) => n.deletedAt === null && isConflictsRootId(n.id),
 	);
+	const duplicateRoots: NodeMeta[] = [];
 	const duplicateRootIds = new Set<string>();
 	let canonical: NodeMeta | null = null;
 	let touchedRoot: { id: string; action: ConflictsRootAction } | null = null;
 	const repairedIds: string[] = [];
-	const purgedDuplicateIds: string[] = [];
 
 	if (activeConflictRoots.length > 1) {
 		canonical = pickCanonicalConflictsRoot(activeConflictRoots);
 		for (const root of activeConflictRoots) {
-			if (root.id !== canonical.id) duplicateRootIds.add(root.id);
+			if (root.id !== canonical.id) {
+				duplicateRoots.push(root);
+				duplicateRootIds.add(root.id);
+			}
 		}
 	}
 
@@ -381,7 +386,7 @@ export async function repairConflictsHierarchy(
 	);
 
 	if (duplicateRootIds.size === 0 && orphans.length === 0) {
-		return { touchedRoot: null, repairedIds: [], purgedDuplicateIds: [] };
+		return { touchedRoot: null, repairedIds: [] };
 	}
 
 	if (!canonical) {
@@ -407,16 +412,34 @@ export async function repairConflictsHierarchy(
 		}
 	}
 
+	// Never purge duplicate system roots: conserve any with user text, attachments, or secrets,
+	// and only soft-delete unmodified empty default ones.
+	for (const dup of duplicateRoots) {
+		const [dupBody, activeAtts] = await Promise.all([
+			db.getNodeBody(key, dup.id),
+			db.getAttachmentMetasByNode(key, dup.id),
+		]);
+		const trimmed = (dupBody?.content ?? '').trim();
+		const hasCustomText = trimmed.length > 0 && trimmed !== CONFLICTS_DEFAULT_BODY;
+		const hasSecrets = Boolean(dupBody?.secrets && dupBody.secrets.length > 0);
+		const hasAttachments = (dup.attachmentIds?.length ?? 0) > 0 || activeAtts.length > 0;
+		if (hasCustomText || hasSecrets || hasAttachments) {
+			continue;
+		}
+		updates.push({
+			...dup,
+			deletedAt: now,
+			updatedAt: now,
+			rev: Math.max(dup.rev, options?.syncedNodeRevs?.[dup.id] ?? 0) + 1,
+		});
+		repairedIds.push(dup.id);
+	}
+
 	if (updates.length > 0) {
 		await db.saveNodeMetaBatch(key, updates, true);
 	}
 
-	for (const dupId of duplicateRootIds) {
-		await db.purgeNodePermanently(dupId, true);
-		purgedDuplicateIds.push(dupId);
-	}
-
-	return { touchedRoot, repairedIds, purgedDuplicateIds };
+	return { touchedRoot, repairedIds };
 }
 
 export interface SyncVaultOptions {
@@ -1993,9 +2016,6 @@ export async function syncVault(
 	}
 	for (const repairedId of hierarchyRepair.repairedIds) {
 		await pushLocalNode(repairedId);
-	}
-	for (const dupId of hierarchyRepair.purgedDuplicateIds) {
-		await pushLocalNode(dupId);
 	}
 
 	// Do NOT blindly overwrite syncedFileEtags via a trailing listFiles() call:
