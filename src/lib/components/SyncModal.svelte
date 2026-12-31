@@ -21,6 +21,9 @@
 	let relinkNewPassword = $state('');
 	let relinking = $state(false);
 	let relinkSuccess = $state<string | null>(null);
+	let mergeOldPassword = $state('');
+	let mergingRotation = $state(false);
+	let mergeRotationSuccess = $state<string | null>(null);
 	let pickingFolder = $state(false);
 	let busy = $state(false);
 	let disconnecting = $state(false);
@@ -45,6 +48,9 @@
 	const connected = $derived(syncManager.isConnected(containerId));
 	const sessionExpired = $derived(syncManager.isSessionExpired(containerId));
 	const keyRotationRequired = $derived(syncManager.keyRotationRequiredByContainer[containerId] ?? null);
+	const rotationRecoveryRequired = $derived(
+		syncManager.rotationRecoveryRequiredByContainer[containerId] ?? null,
+	);
 	const status = $derived(syncManager.getStatus(containerId));
 	const summary = $derived(syncManager.summaryByContainer[containerId] ?? null);
 	const syncError = $derived(localError ?? syncManager.errorByContainer[containerId] ?? null);
@@ -206,6 +212,36 @@
 			localError = err instanceof Error ? err.message : 'No se pudo revincular el contenedor.';
 		} finally {
 			relinking = false;
+		}
+	}
+
+	async function handleMergeRotation(e: SubmitEvent) {
+		e.preventDefault();
+		localError = null;
+		mergeRotationSuccess = null;
+		if (!rotationRecoveryRequired?.canAutoMerge && !mergeOldPassword) {
+			localError = 'Ingresá la clave maestra anterior para fusionar los cambios remotos.';
+			return;
+		}
+		mergingRotation = true;
+		try {
+			await syncManager.mergeAndResumeKeyRotation(
+				containerId,
+				containerName,
+				vault,
+				rotationRecoveryRequired?.canAutoMerge ? undefined : mergeOldPassword,
+			);
+			mergeOldPassword = '';
+			cfg = syncManager.getConfig(containerId, containerName);
+			mergeRotationSuccess =
+				'Cambios remotos fusionados y rotación de clave maestra completada correctamente.';
+		} catch (err) {
+			localError =
+				err instanceof Error
+					? err.message
+					: 'No se pudo fusionar y completar la rotación de clave maestra.';
+		} finally {
+			mergingRotation = false;
 		}
 	}
 </script>
@@ -408,6 +444,38 @@
 
 			{#if relinkSuccess}
 				<div class="ok-banner" role="status">{relinkSuccess}</div>
+			{/if}
+
+			{#if rotationRecoveryRequired}
+				<form class="relink-box" onsubmit={handleMergeRotation}>
+					<strong>🔄 Rotación de clave pendiente con cambios remotos</strong>
+					<small>
+						Otro dispositivo modificó {rotationRecoveryRequired.changedPaths.length === 1
+							? '1 archivo'
+							: `${rotationRecoveryRequired.changedPaths.length} archivos`} mientras se completaba el cambio de clave maestra. Podés fusionarlos y terminar de publicar la nueva clave sin perder nada.
+					</small>
+					{#if !rotationRecoveryRequired.canAutoMerge}
+						<label class="field">
+							<span>Clave maestra anterior</span>
+							<input
+								type="password"
+								bind:value={mergeOldPassword}
+								autocomplete="current-password"
+								placeholder="Ingresá la clave anterior para descifrar los cambios remotos"
+								required
+								disabled={mergingRotation} />
+						</label>
+					{/if}
+					<button type="submit" class="primary-btn" disabled={mergingRotation}>
+						{mergingRotation
+							? 'Fusionando y publicando…'
+							: 'Fusionar cambios remotos y completar rotación'}
+					</button>
+				</form>
+			{/if}
+
+			{#if mergeRotationSuccess}
+				<div class="ok-banner" role="status">{mergeRotationSuccess}</div>
 			{/if}
 
 			{#if sessionExpired && !connected}

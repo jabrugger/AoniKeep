@@ -4,6 +4,16 @@ export interface EncryptedEnvelope {
 	ct: string;
 }
 
+export interface PendingKeyRotationState {
+	fromKeyGeneration: number;
+	toKeyGeneration: number;
+	startedAt: number;
+	baselineFingerprints?: Record<string, string>;
+	preRotationNodeRevs?: Record<string, number>;
+	previousKeyEnvelope?: EncryptedEnvelope;
+	publishedPaths: Record<string, { writeId?: string; updatedAt: number }>;
+}
+
 export interface VaultMeta {
 	version: 1;
 	/** Monotonic container data/metadata format version. Older apps refuse to open/sync newer formats. */
@@ -20,6 +30,8 @@ export interface VaultMeta {
 	autoLockMinutes: number;
 	createdAt: number;
 	updatedAt: number;
+	/** Local-only resumable rotation state (NEVER uploaded to remote vault.meta.json). */
+	pendingKeyRotation?: PendingKeyRotationState;
 }
 
 export type NoteKind = 'note' | 'checklist' | 'sheet';

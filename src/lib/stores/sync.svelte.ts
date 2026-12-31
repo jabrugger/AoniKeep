@@ -75,6 +75,9 @@ export class SyncManager {
 	keyRotationRequiredByContainer = $state<
 		Record<string, { remoteKeyGen: number; localKeyGen: number } | null>
 	>({});
+	rotationRecoveryRequiredByContainer = $state<
+		Record<string, { canAutoMerge: boolean; changedPaths: string[] } | null>
+	>({});
 	online = $state<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
 
 	private adapters = new Map<string, SyncAdapter>();
@@ -830,7 +833,11 @@ export class SyncManager {
 		containerId: string,
 		containerName: string,
 		vault: VaultStore,
-		options?: { rotationBaseline?: Record<string, string> },
+		options?: {
+			rotationBaseline?: Record<string, string>;
+			mergeDivergentRemoteDuringRotation?: boolean;
+			oldPasswordForRotationMerge?: string;
+		},
 	): Promise<SyncSummary | null> {
 		this.assertContainerUnlocked(containerId, vault);
 		const cfg = this.getConfig(containerId, containerName);
@@ -872,6 +879,8 @@ export class SyncManager {
 			const result = await vault.syncWithAdapter(adapter, cfg.syncedNodeRevs, cfg.syncedFileEtags, {
 				rotationBaseline: options?.rotationBaseline,
 				prevSyncedWriteIds: cfg.syncedNodeWriteIds,
+				mergeDivergentRemoteDuringRotation: options?.mergeDivergentRemoteDuringRotation,
+				oldPasswordForRotationMerge: options?.oldPasswordForRotationMerge,
 			});
 
 			this.updateConfig(containerId, containerName, {
@@ -887,6 +896,10 @@ export class SyncManager {
 				...this.keyRotationRequiredByContainer,
 				[containerId]: null,
 			};
+			this.rotationRecoveryRequiredByContainer = {
+				...this.rotationRecoveryRequiredByContainer,
+				[containerId]: null,
+			};
 			this.sessionExpiredByContainer = {
 				...this.sessionExpiredByContainer,
 				[containerId]: false,
@@ -899,6 +912,14 @@ export class SyncManager {
 					[containerId]: {
 						remoteKeyGen: err.remoteKeyGeneration,
 						localKeyGen: err.localKeyGeneration,
+					},
+				};
+			} else if (err instanceof RemoteChangedDuringRotationError) {
+				this.rotationRecoveryRequiredByContainer = {
+					...this.rotationRecoveryRequiredByContainer,
+					[containerId]: {
+						canAutoMerge: err.canAutoMerge,
+						changedPaths: err.changedPaths,
 					},
 				};
 			}
@@ -946,8 +967,17 @@ export class SyncManager {
 
 		const cfg = this.getConfig(containerId, containerName);
 		if (cfg.provider === 'none') {
-			const res = await vault.changeMasterPassword(currentPassword, newPassword, options);
+			const res = await vault.changeMasterPassword(currentPassword, newPassword, {
+				...options,
+				keepPreviousKeyForSync: false,
+			});
 			return { ...res, synced: false };
+		}
+
+		if (vault.hasPendingKeyRotation) {
+			throw new Error(
+				'Tenés una rotación de clave maestra pendiente de publicar. Sincronizá para completarla antes de cambiar la clave nuevamente.',
+			);
 		}
 
 		this.assertContainerUnlocked(containerId, vault);
@@ -971,13 +1001,18 @@ export class SyncManager {
 		try {
 			// 1. Mandatory pre-rotation sync so we have ALL remote edits/notes before re-encrypting.
 			await this.syncNowInternal(containerId, containerName, vault);
+			const postPreSyncCfg = this.getConfig(containerId, containerName);
 
 			// 2. Snapshot remote file fingerprints right after the clean pre-rotation sync.
 			const baseline = buildRemoteFilesFingerprintMap(await adapter.listFiles());
 
-			// 3. Derive/re-encrypt locally; abort BEFORE committing if remote changed in the meantime.
+			// 3. Derive/re-encrypt locally (persisting pendingKeyRotation + wrapped previous key atomically);
+			//    abort BEFORE committing if remote changed in the meantime.
 			const res = await vault.changeMasterPassword(currentPassword, newPassword, {
 				...options,
+				rotationBaseline: baseline,
+				preRotationNodeRevs: { ...postPreSyncCfg.syncedNodeRevs },
+				keepPreviousKeyForSync: true,
 				beforeCommit: async () => {
 					const latest = buildRemoteFilesFingerprintMap(await adapter.listFiles());
 					if (!remoteFingerprintMapsEqual(baseline, latest)) {
@@ -992,6 +1027,26 @@ export class SyncManager {
 			});
 
 			return { ...res, synced: true };
+		} finally {
+			this.rotationInFlight.delete(containerId);
+		}
+	}
+
+	async mergeAndResumeKeyRotation(
+		containerId: string,
+		containerName: string,
+		vault: VaultStore,
+		oldPassword?: string,
+	): Promise<SyncSummary | null> {
+		if (this.rotationInFlight.has(containerId)) {
+			throw new Error('Hay un cambio de clave maestra en curso. Esperá a que termine antes de reanudar.');
+		}
+		this.rotationInFlight.add(containerId);
+		try {
+			return await this.syncNowInternal(containerId, containerName, vault, {
+				mergeDivergentRemoteDuringRotation: true,
+				oldPasswordForRotationMerge: oldPassword,
+			});
 		} finally {
 			this.rotationInFlight.delete(containerId);
 		}

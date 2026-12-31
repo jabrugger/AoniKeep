@@ -53,11 +53,17 @@ export class VaultKeyRotatedRemotelyError extends Error {
 }
 
 export class RemoteChangedDuringRotationError extends Error {
+	readonly canAutoMerge: boolean;
+	readonly changedPaths: string[];
+
 	constructor(
-		message = 'El remoto cambió mientras rotabas la clave maestra. Se abortó la publicación para no sobrescribir datos; sincronizá primero y volvé a intentarlo.',
+		message = 'El remoto cambió mientras rotabas la clave maestra. Se abortó la publicación para no sobrescribir datos; sincronizá o fusioná los cambios remotos antes de completar la rotación.',
+		options?: { canAutoMerge?: boolean; changedPaths?: string[] },
 	) {
 		super(message);
 		this.name = 'RemoteChangedDuringRotationError';
+		this.canAutoMerge = Boolean(options?.canAutoMerge);
+		this.changedPaths = options?.changedPaths ?? [];
 	}
 }
 
@@ -555,5 +561,94 @@ export async function unlockVaultWithRememberedKeyPayload(
 		throw new InvalidPasswordError('La llave guardada en este equipo no es válida.');
 	} finally {
 		rawVaultKey.fill(0);
+	}
+}
+
+/**
+ * Wraps the previous vault key (derived from `oldMeta` + `oldPassword`) encrypted under `newKey`
+ * so an interrupted master-key rotation can safely decrypt and merge concurrent remote edits
+ * without asking for the old password again. Never synced to remote storage.
+ */
+export async function wrapPreviousVaultKey(
+	oldMeta: VaultMeta,
+	oldPassword: string,
+	newKey: CryptoKey,
+): Promise<EncryptedEnvelope> {
+	const rawOldKey = await deriveExtractableVaultKeyBytes(
+		oldPassword,
+		base64ToBytes(oldMeta.salt),
+		oldMeta.iterations,
+	);
+	try {
+		const oldKey = await globalThis.crypto.subtle.importKey(
+			'raw',
+			rawOldKey,
+			{ name: 'AES-GCM' },
+			false,
+			['encrypt', 'decrypt'],
+		);
+		const payload = await decryptJson<{ sentinel: string; vaultId: string }>(
+			oldKey,
+			oldMeta.verifier,
+		);
+		if (payload.sentinel !== VERIFIER_SENTINEL || payload.vaultId !== oldMeta.vaultId) {
+			throw new InvalidPasswordError();
+		}
+		return await encryptJson(newKey, {
+			v: 1,
+			vaultId: oldMeta.vaultId,
+			keyGeneration: oldMeta.keyGeneration ?? 1,
+			k: bytesToBase64(rawOldKey),
+		});
+	} catch (err) {
+		if (err instanceof InvalidPasswordError) throw err;
+		throw new InvalidPasswordError();
+	} finally {
+		rawOldKey.fill(0);
+	}
+}
+
+/**
+ * Unwraps a previously wrapped old vault key using `newKey` and verifies it against `remoteMeta.verifier`.
+ * Returns a non-extractable AES-256-GCM CryptoKey.
+ */
+export async function unwrapPreviousVaultKey(
+	newKey: CryptoKey,
+	envelope: EncryptedEnvelope,
+	remoteMeta: VaultMeta,
+): Promise<CryptoKey> {
+	let parsed: { v: number; vaultId: string; keyGeneration: number; k: string };
+	try {
+		parsed = await decryptJson(newKey, envelope);
+	} catch {
+		throw new InvalidPasswordError('No se pudo recuperar la clave anterior guardada localmente.');
+	}
+	if (!parsed || parsed.v !== 1 || parsed.vaultId !== remoteMeta.vaultId || !parsed.k) {
+		throw new InvalidPasswordError('La clave anterior guardada no corresponde a este contenedor.');
+	}
+	const rawOldKey = base64ToBytes(parsed.k);
+	try {
+		const oldKey = await globalThis.crypto.subtle.importKey(
+			'raw',
+			rawOldKey,
+			{ name: 'AES-GCM' },
+			false,
+			['encrypt', 'decrypt'],
+		);
+		const verifierPayload = await decryptJson<{ sentinel: string; vaultId: string }>(
+			oldKey,
+			remoteMeta.verifier,
+		);
+		if (verifierPayload.sentinel !== VERIFIER_SENTINEL || verifierPayload.vaultId !== remoteMeta.vaultId) {
+			throw new InvalidPasswordError(
+				'La clave anterior guardada ya no coincide con la clave remota.',
+			);
+		}
+		return oldKey;
+	} catch (err) {
+		if (err instanceof InvalidPasswordError) throw err;
+		throw new InvalidPasswordError('La clave anterior guardada no es válida para fusionar el remoto.');
+	} finally {
+		rawOldKey.fill(0);
 	}
 }

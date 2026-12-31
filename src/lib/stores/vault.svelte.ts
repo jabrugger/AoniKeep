@@ -20,6 +20,7 @@ import {
 	unlockVaultWithRememberedKeyPayload,
 	verifyAndUnlockVault,
 	verifyPin,
+	wrapPreviousVaultKey,
 } from '../crypto/vaultCrypto.js';
 import { defaultDesktopVaultKeyring, type VaultKeyringBackend } from '../storage/deviceKeyring.js';
 import {
@@ -461,10 +462,24 @@ export class VaultStore {
 		await this.finishUnlock(key);
 	}
 
+	get hasPendingKeyRotation(): boolean {
+		return Boolean(this.vaultMeta?.pendingKeyRotation);
+	}
+
+	get hasWrappedPreviousKey(): boolean {
+		return Boolean(this.vaultMeta?.pendingKeyRotation?.previousKeyEnvelope);
+	}
+
 	async changeMasterPassword(
 		currentPassword: string,
 		newPassword: string,
-		options?: { iterations?: number; beforeCommit?: () => Promise<void> },
+		options?: {
+			iterations?: number;
+			beforeCommit?: () => Promise<void>;
+			keepPreviousKeyForSync?: boolean;
+			rotationBaseline?: Record<string, string>;
+			preRotationNodeRevs?: Record<string, number>;
+		},
 	): Promise<{
 		keyGeneration: number;
 		nodeCount: number;
@@ -486,11 +501,37 @@ export class VaultStore {
 		await verifyAndUnlockVault(this.vaultMeta, currentPassword);
 		await this.waitForPendingWrites();
 
-		const { meta: nextMeta, key: newKey } = await rotateVaultMeta(
+		const { meta: rotatedMeta, key: newKey } = await rotateVaultMeta(
 			this.vaultMeta,
 			newPassword,
 			options,
 		);
+		let nextMeta: VaultMeta = rotatedMeta;
+		if (options?.keepPreviousKeyForSync !== false) {
+			const previousKeyEnvelope = await wrapPreviousVaultKey(
+				this.vaultMeta,
+				currentPassword,
+				newKey,
+			);
+			nextMeta = {
+				...rotatedMeta,
+				pendingKeyRotation: {
+					fromKeyGeneration: this.vaultMeta.keyGeneration ?? 1,
+					toKeyGeneration: rotatedMeta.keyGeneration ?? 2,
+					startedAt: Date.now(),
+					...(options?.rotationBaseline
+						? { baselineFingerprints: { ...options.rotationBaseline } }
+						: {}),
+					...(options?.preRotationNodeRevs
+						? { preRotationNodeRevs: { ...options.preRotationNodeRevs } }
+						: {}),
+					previousKeyEnvelope,
+					publishedPaths: {},
+				},
+			};
+		} else if (nextMeta.pendingKeyRotation) {
+			delete nextMeta.pendingKeyRotation;
+		}
 		if (options?.beforeCommit) {
 			await options.beforeCommit();
 		}
@@ -1972,7 +2013,12 @@ export class VaultStore {
 		adapter: SyncAdapter,
 		prevSyncedRevs: Record<string, number>,
 		prevSyncedEtags?: Record<string, string>,
-		options?: { rotationBaseline?: Record<string, string>; prevSyncedWriteIds?: Record<string, string> },
+		options?: {
+			rotationBaseline?: Record<string, string>;
+			prevSyncedWriteIds?: Record<string, string>;
+			mergeDivergentRemoteDuringRotation?: boolean;
+			oldPasswordForRotationMerge?: string;
+		},
 	): Promise<{
 		summary: SyncSummary;
 		syncedNodeRevs: Record<string, number>;
@@ -1986,6 +2032,8 @@ export class VaultStore {
 				prevSyncedEtags,
 				prevSyncedWriteIds: options?.prevSyncedWriteIds,
 				rotationBaseline: options?.rotationBaseline,
+				mergeDivergentRemoteDuringRotation: options?.mergeDivergentRemoteDuringRotation,
+				oldPasswordForRotationMerge: options?.oldPasswordForRotationMerge,
 				onNodePulled: (pulledId) => {
 					this.bodyCache.delete(pulledId);
 					if (this.selectedNodeId === pulledId) {
@@ -2004,9 +2052,32 @@ export class VaultStore {
 			return result;
 		} finally {
 			if (this.status === 'unlocked') {
+				const freshMeta = await this.db.getVaultMeta();
+				if (freshMeta) this.vaultMeta = freshMeta;
 				await this.refreshPendingSyncCount();
 			}
 		}
+	}
+
+	async mergeAndResumeKeyRotation(
+		adapter: SyncAdapter,
+		prevSyncedRevs: Record<string, number>,
+		prevSyncedEtags?: Record<string, string>,
+		options?: {
+			prevSyncedWriteIds?: Record<string, string>;
+			oldPassword?: string;
+		},
+	): Promise<{
+		summary: SyncSummary;
+		syncedNodeRevs: Record<string, number>;
+		syncedNodeWriteIds: Record<string, string>;
+		syncedFileEtags: Record<string, string>;
+	}> {
+		return this.syncWithAdapter(adapter, prevSyncedRevs, prevSyncedEtags, {
+			prevSyncedWriteIds: options?.prevSyncedWriteIds,
+			mergeDivergentRemoteDuringRotation: true,
+			oldPasswordForRotationMerge: options?.oldPassword,
+		});
 	}
 
 	private async reloadFromDb(): Promise<void> {

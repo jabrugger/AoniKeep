@@ -3,13 +3,16 @@ import {
 	base64ToBytes,
 	bytesToBase64,
 	CURRENT_VAULT_FORMAT_VERSION,
+	decryptBytes,
 	decryptJson,
 	encryptJson,
 	RemoteChangedDuringRotationError,
 	RemoteIntegrityError,
 	sha256Hex,
+	unwrapPreviousVaultKey,
 	VaultKeyRotatedRemotelyError,
 	VaultVersionMismatchError,
+	verifyAndUnlockVault,
 } from '../crypto/vaultCrypto.js';
 import type { VaultDb } from '../storage/vaultDb.js';
 import type {
@@ -118,6 +121,75 @@ function isSyncableRemotePath(path: string): boolean {
 	);
 }
 
+function sanitizeVaultMetaForRemote(meta: VaultMeta, formatVersion: number): VaultMeta {
+	const cleaned: VaultMeta = {
+		...meta,
+		formatVersion,
+		protectedPinSalt: null,
+		protectedPinHash: null,
+	};
+	delete cleaned.pendingKeyRotation;
+	return cleaned;
+}
+
+async function tryVerifyRemoteFileWithKey(
+	key: CryptoKey,
+	path: string,
+	rawJson: string,
+): Promise<boolean> {
+	const conflict = parseSyncthingConflictPath(path);
+	const nodeId =
+		conflict?.subdir === 'nodes'
+			? conflict.baseId
+			: parseIdFromPath(path, NODE_PREFIX, NODE_SUFFIX);
+	if (nodeId) {
+		try {
+			await parseAndVerifyRemoteBundle(key, nodeId, rawJson);
+			return true;
+		} catch (err) {
+			if (err instanceof RemoteIntegrityError) throw err;
+			return false;
+		}
+	}
+	const blobId =
+		conflict?.subdir === 'blobs'
+			? conflict.baseId
+			: parseIdFromPath(path, BLOB_PREFIX, BLOB_SUFFIX);
+	if (blobId) {
+		try {
+			const bundle = JSON.parse(rawJson) as RemoteAttachmentBundle;
+			const meta = await decryptJson<AttachmentMeta>(key, bundle.metaEnvelope);
+			if (bundle.id !== blobId || meta.id !== blobId || meta.nodeId !== bundle.nodeId) {
+				throw new RemoteIntegrityError(`Integridad remota comprometida en adjunto ${blobId}.`);
+			}
+			return true;
+		} catch (err) {
+			if (err instanceof RemoteIntegrityError) throw err;
+			return false;
+		}
+	}
+	const calId =
+		conflict?.subdir === 'calendar'
+			? conflict.baseId
+			: parseIdFromPath(path, CALENDAR_PREFIX, CALENDAR_SUFFIX);
+	if (calId) {
+		try {
+			const bundle = JSON.parse(rawJson) as RemoteCalendarBundle;
+			const item = await decryptJson<CalendarItem>(key, bundle.envelope);
+			if (item.id !== calId || item.rev !== bundle.rev) {
+				throw new RemoteIntegrityError(
+					`Integridad remota comprometida en evento de calendario ${calId}.`,
+				);
+			}
+			return true;
+		} catch (err) {
+			if (err instanceof RemoteIntegrityError) throw err;
+			return false;
+		}
+	}
+	return false;
+}
+
 export function buildRemoteFilesFingerprintMap(files: RemoteFileMeta[]): Record<string, string> {
 	const map: Record<string, string> = {};
 	for (const file of files) {
@@ -207,6 +279,8 @@ export interface SyncVaultOptions {
 	prevSyncedEtags?: Record<string, string>;
 	prevSyncedWriteIds?: Record<string, string>;
 	rotationBaseline?: Record<string, string>;
+	mergeDivergentRemoteDuringRotation?: boolean;
+	oldPasswordForRotationMerge?: string;
 	onNodePulled?: (nodeId: string) => void;
 }
 
@@ -359,15 +433,13 @@ export async function syncVault(
 		timestamp: Date.now(),
 	};
 
-	// 1. Verify or upload vault.meta.json (NEVER leave PIN hash on cloud — auto-sanitize legacy files too!)
+	// 1. Verify or upload vault.meta.json (NEVER leave PIN hash or pendingKeyRotation on cloud!)
 	const remoteVaultRaw = await adapter.getText(VAULT_META_PATH);
 	if (!remoteVaultRaw) {
-		const sanitizedMeta: VaultMeta = {
-			...localVaultMeta,
-			formatVersion: Math.max(localVaultMeta.formatVersion ?? 1, CURRENT_VAULT_FORMAT_VERSION),
-			protectedPinSalt: null,
-			protectedPinHash: null,
-		};
+		const sanitizedMeta = sanitizeVaultMetaForRemote(
+			localVaultMeta,
+			Math.max(localVaultMeta.formatVersion ?? 1, CURRENT_VAULT_FORMAT_VERSION),
+		);
 		await adapter.putText(VAULT_META_PATH, JSON.stringify(sanitizedMeta));
 	} else {
 		const remoteVault = JSON.parse(remoteVaultRaw) as VaultMeta;
@@ -385,9 +457,17 @@ export async function syncVault(
 			throw new VaultKeyRotatedRemotelyError(remoteKeyGen, localKeyGen);
 		}
 
-		// Case B: Local key was rotated -> verify remote did NOT change before re-pushing anything!
+		// Clean up leftover pendingKeyRotation if vault.meta.json already made it to remote before a crash.
+		if (localKeyGen === remoteKeyGen && localVaultMeta.pendingKeyRotation) {
+			const cleanedLocal: VaultMeta = { ...localVaultMeta };
+			delete cleanedLocal.pendingKeyRotation;
+			await db.putVaultMeta(cleanedLocal);
+		}
+
+		// Case B: Local key was rotated -> resume safely if prior publish was interrupted,
+		// and abort (or merge with previous key) if another device actually changed remote files!
 		if (localKeyGen > remoteKeyGen) {
-			const [currentRemoteFiles, localMetaRecords, localBlobs, localCalRecords] = await Promise.all([
+			let [currentRemoteFiles, localMetaRecords, localBlobs, localCalRecords] = await Promise.all([
 				adapter.listFiles(),
 				db.getAllRawNodeMetaRecords(),
 				db.getAllRawAttachmentRecords(),
@@ -397,43 +477,363 @@ export async function syncVault(
 			const localBlobIds = new Set(localBlobs.map((r) => r.id));
 			const localCalIds = new Set(localCalRecords.map((r) => r.id));
 			const currentFingerprints = buildRemoteFilesFingerprintMap(currentRemoteFiles);
-			const baseline = options?.rotationBaseline;
+			const pending = localVaultMeta.pendingKeyRotation;
+			const baseline = options?.rotationBaseline ?? pending?.baselineFingerprints;
+			const preRotationNodeRevs = pending?.preRotationNodeRevs ?? prevSyncedRevs;
 
-			if (baseline) {
-				if (!remoteFingerprintMapsEqual(baseline, currentFingerprints)) {
-					throw new RemoteChangedDuringRotationError();
+			const alreadyPublishedWithNewKey = new Set<string>();
+			const divergentRemoteFiles: Array<{ file: RemoteFileMeta; raw: string }> = [];
+
+			for (const rf of currentRemoteFiles) {
+				if (rf.path === VAULT_META_PATH) continue;
+				const conflict = parseSyncthingConflictPath(rf.path);
+				const nid = conflict ? null : parseIdFromPath(rf.path, NODE_PREFIX, NODE_SUFFIX);
+				const bid = conflict ? null : parseIdFromPath(rf.path, BLOB_PREFIX, BLOB_SUFFIX);
+				const cid = conflict ? null : parseIdFromPath(rf.path, CALENDAR_PREFIX, CALENDAR_SUFFIX);
+				if (!conflict && !nid && !bid && !cid) continue;
+
+				const inPublished = Boolean(pending?.publishedPaths?.[rf.path]);
+				const fingerprintDiffers = Boolean(
+					baseline && currentFingerprints[rf.path] !== baseline[rf.path],
+				);
+				const missingLocally =
+					Boolean(conflict) ||
+					Boolean(nid && !localNodeIds.has(nid)) ||
+					Boolean(bid && !localBlobIds.has(bid)) ||
+					Boolean(cid && !localCalIds.has(cid));
+				const etagDiffers = Boolean(
+					rf.etag && syncedFileEtags[rf.path] && rf.etag !== syncedFileEtags[rf.path],
+				);
+				const noCachedEtag = !syncedFileEtags[rf.path];
+
+				const shouldInspect = baseline
+					? inPublished || fingerprintDiffers || missingLocally
+					: inPublished || missingLocally || etagDiffers || noCachedEtag;
+
+				if (!shouldInspect) continue;
+
+				const raw = await adapter.getText(rf.path);
+				if (!raw) continue;
+
+				const validWithNewKey = await tryVerifyRemoteFileWithKey(key, rf.path, raw);
+				if (validWithNewKey) {
+					alreadyPublishedWithNewKey.add(rf.path);
+					continue;
 				}
-			} else {
-				for (const rf of currentRemoteFiles) {
-					const nid = parseIdFromPath(rf.path, NODE_PREFIX, NODE_SUFFIX);
-					if (nid && !localNodeIds.has(nid)) {
-						throw new RemoteChangedDuringRotationError();
+
+				let diverged = false;
+				if (baseline) {
+					diverged = Boolean(conflict) || currentFingerprints[rf.path] !== baseline[rf.path];
+				} else if (missingLocally || etagDiffers) {
+					diverged = true;
+				} else if (nid) {
+					try {
+						const parsed = JSON.parse(raw) as RemoteNodeBundle;
+						const lastSyncedRev = prevSyncedRevs[nid] ?? 0;
+						const lastSyncedWriteId = syncedNodeWriteIds[nid];
+						if (lastSyncedRev > 0 && parsed.rev > lastSyncedRev) {
+							diverged = true;
+						} else if (lastSyncedWriteId && parsed.writeId && parsed.writeId !== lastSyncedWriteId) {
+							diverged = true;
+						}
+					} catch {
+						diverged = true;
 					}
-					const bid = parseIdFromPath(rf.path, BLOB_PREFIX, BLOB_SUFFIX);
-					if (bid && !localBlobIds.has(bid)) {
-						throw new RemoteChangedDuringRotationError();
-					}
-					const cid = parseIdFromPath(rf.path, CALENDAR_PREFIX, CALENDAR_SUFFIX);
-					if (cid && !localCalIds.has(cid)) {
-						throw new RemoteChangedDuringRotationError();
-					}
-					if (
-						(nid || bid || cid) &&
-						rf.etag &&
-						syncedFileEtags[rf.path] &&
-						rf.etag !== syncedFileEtags[rf.path]
-					) {
-						throw new RemoteChangedDuringRotationError();
+				} else if (cid) {
+					try {
+						const parsed = JSON.parse(raw) as RemoteCalendarBundle;
+						if (rf.etag && syncedFileEtags[rf.path] && rf.etag !== syncedFileEtags[rf.path]) {
+							diverged = true;
+						} else if (typeof parsed.rev !== 'number') {
+							diverged = true;
+						}
+					} catch {
+						diverged = true;
 					}
 				}
+
+				if (diverged) {
+					divergentRemoteFiles.push({ file: rf, raw });
+				}
+			}
+
+			let workingPending = pending ? { ...pending, publishedPaths: { ...pending.publishedPaths } } : undefined;
+			const persistPending = async () => {
+				if (!workingPending) return;
+				await db.putVaultMeta({
+					...localVaultMeta,
+					pendingKeyRotation: workingPending,
+				});
+			};
+
+			if (divergentRemoteFiles.length > 0) {
+				const changedPaths = divergentRemoteFiles.map((d) => d.file.path);
+				const canAutoMerge = Boolean(pending?.previousKeyEnvelope);
+				if (!options?.mergeDivergentRemoteDuringRotation) {
+					throw new RemoteChangedDuringRotationError(undefined, {
+						canAutoMerge,
+						changedPaths,
+					});
+				}
+
+				let oldKey: CryptoKey;
+				if (pending?.previousKeyEnvelope) {
+					oldKey = await unwrapPreviousVaultKey(key, pending.previousKeyEnvelope, remoteVault);
+				} else if (options.oldPasswordForRotationMerge) {
+					oldKey = await verifyAndUnlockVault(remoteVault, options.oldPasswordForRotationMerge);
+				} else {
+					throw new RemoteChangedDuringRotationError(
+						'Ingresá la clave maestra anterior para descifrar y fusionar los cambios remotos pendientes.',
+						{ canAutoMerge: false, changedPaths },
+					);
+				}
+
+				const updatedBaseline = { ...(workingPending?.baselineFingerprints ?? currentFingerprints) };
+				const conflictDate = new Date(summary.timestamp).toLocaleString();
+
+				for (const item of divergentRemoteFiles) {
+					const path = item.file.path;
+					const conflictInfo = parseSyncthingConflictPath(path);
+					const nid = conflictInfo?.subdir === 'nodes' ? conflictInfo.baseId : parseIdFromPath(path, NODE_PREFIX, NODE_SUFFIX);
+					const bid = conflictInfo?.subdir === 'blobs' ? conflictInfo.baseId : parseIdFromPath(path, BLOB_PREFIX, BLOB_SUFFIX);
+					const cid = conflictInfo?.subdir === 'calendar' ? conflictInfo.baseId : parseIdFromPath(path, CALENDAR_PREFIX, CALENDAR_SUFFIX);
+
+					try {
+						if (nid) {
+							const remoteBundle = await parseAndVerifyRemoteBundle(oldKey, nid, item.raw);
+							const remoteMetaObj = await decryptJson<NodeMeta>(oldKey, remoteBundle.metaEnvelope);
+							const remoteBodyObj = remoteBundle.bodyEnvelope
+								? await decryptJson<NodeBody>(oldKey, remoteBundle.bodyEnvelope)
+								: null;
+
+							if (conflictInfo) {
+								const detId = await computeDeterministicConflictId(
+									'syncthing-conflict',
+									`${nid}:${remoteBundle.writeId ?? remoteBundle.metaEnvelope.iv}`,
+								);
+								if (!remoteBundle.purged && !(await db.getRawNodeMetaRecord(detId))) {
+									const created = await createConflictCopyInDb(
+										db,
+										key,
+										summary.timestamp,
+										remoteMetaObj,
+										remoteBodyObj,
+										`Conflicto ${conflictDate}`,
+										undefined,
+										undefined,
+										detId,
+										`syncthing:${detId}`,
+									);
+									if (created) summary.conflicts++;
+								}
+								await adapter.deleteFile(path).catch(() => {});
+								continue;
+							}
+
+							const localMetaRec = await db.getRawNodeMetaRecord(nid);
+							const localBodyRec =
+								localMetaRec && !localMetaRec.purged ? await db.getRawNodeBodyRecord(nid) : undefined;
+							const baseRev = preRotationNodeRevs[nid] ?? 0;
+
+							if (!localMetaRec) {
+								if (!remoteBundle.purged) {
+									await db.saveNodeMeta(key, remoteMetaObj, true);
+									if (remoteBodyObj) await db.saveNodeBody(key, remoteBodyObj, true);
+								} else {
+									const purgedEnv = await encryptJson(key, { ...remoteMetaObj, purged: true });
+									await db.putRawNodeMetaRecord({
+										id: nid,
+										envelope: purgedEnv,
+										updatedAt: remoteBundle.updatedAt,
+										dirty: true,
+										deleted: true,
+										purged: true,
+									});
+								}
+								syncedNodeRevs[nid] = remoteBundle.rev;
+								summary.pulledNodes++;
+								options?.onNodePulled?.(nid);
+							} else if (localMetaRec.purged) {
+								if (!remoteBundle.purged && remoteBundle.rev > baseRev) {
+									await createConflictCopyInDb(
+										db,
+										key,
+										summary.timestamp,
+										remoteMetaObj,
+										remoteBodyObj,
+										'Editada tras eliminación',
+									);
+									summary.conflicts++;
+								}
+							} else {
+								const localMetaObj = await decryptJson<NodeMeta>(key, localMetaRec.envelope);
+								const localBodyObj = localBodyRec
+									? await decryptJson<NodeBody>(key, localBodyRec.envelope)
+									: null;
+								const localEffectiveRev = Math.max(localMetaObj.rev, localBodyObj?.rev ?? 0);
+
+								if (remoteBundle.purged) {
+									if (localEffectiveRev > baseRev) {
+										await createConflictCopyInDb(
+											db,
+											key,
+											summary.timestamp,
+											localMetaObj,
+											localBodyObj,
+											'Editada tras eliminación',
+											nid,
+										);
+										summary.conflicts++;
+									}
+									const purgedMeta = { ...remoteMetaObj, purged: true };
+									await db.putRawNodeMetaRecord({
+										id: nid,
+										envelope: await encryptJson(key, purgedMeta),
+										updatedAt: remoteBundle.updatedAt,
+										dirty: true,
+										deleted: true,
+										purged: true,
+									});
+									await db.purgeNodePermanently(nid, true);
+									syncedNodeRevs[nid] = remoteBundle.rev;
+									summary.pulledNodes++;
+									options?.onNodePulled?.(nid);
+								} else if (areNodeSnapshotsEquivalent(localMetaObj, localBodyObj, remoteMetaObj, remoteBodyObj)) {
+									syncedNodeRevs[nid] = Math.max(localEffectiveRev, remoteBundle.rev);
+								} else if (localEffectiveRev <= baseRev) {
+									const nextRev = Math.max(localEffectiveRev, remoteBundle.rev);
+									await db.saveNodeMeta(key, { ...remoteMetaObj, rev: nextRev }, true);
+									if (remoteBodyObj) {
+										await db.saveNodeBody(key, { ...remoteBodyObj, rev: nextRev }, true);
+									}
+									syncedNodeRevs[nid] = nextRev;
+									summary.pulledNodes++;
+									options?.onNodePulled?.(nid);
+								} else {
+									const localUpdatedAt = Math.max(localMetaRec.updatedAt, localBodyRec?.updatedAt ?? 0);
+									const localWins = localUpdatedAt >= remoteBundle.updatedAt;
+									const loserMeta = localWins ? remoteMetaObj : localMetaObj;
+									const loserBody = localWins ? remoteBodyObj : localBodyObj;
+									await createConflictCopyInDb(
+										db,
+										key,
+										summary.timestamp,
+										loserMeta,
+										loserBody,
+										`Conflicto ${conflictDate}`,
+									);
+									summary.conflicts++;
+									const nextRev = Math.max(localEffectiveRev, remoteBundle.rev) + 1;
+									if (localWins) {
+										await db.saveNodeMeta(key, { ...localMetaObj, rev: nextRev }, true);
+										if (localBodyObj) {
+											await db.saveNodeBody(key, { ...localBodyObj, rev: nextRev }, true);
+										}
+									} else {
+										await db.saveNodeMeta(key, { ...remoteMetaObj, rev: nextRev }, true);
+										if (remoteBodyObj) {
+											await db.saveNodeBody(key, { ...remoteBodyObj, rev: nextRev }, true);
+										}
+										summary.pulledNodes++;
+										options?.onNodePulled?.(nid);
+									}
+									syncedNodeRevs[nid] = nextRev;
+								}
+							}
+						} else if (bid) {
+							const bundle = JSON.parse(item.raw) as RemoteAttachmentBundle;
+							const attMeta = await decryptJson<AttachmentMeta>(oldKey, bundle.metaEnvelope);
+							if (bundle.id !== bid || attMeta.id !== bid || attMeta.nodeId !== bundle.nodeId) {
+								throw new RemoteIntegrityError(`Integridad remota comprometida en adjunto ${bid}.`);
+							}
+							const localRec = await db.getRawAttachmentRecord(bid);
+							if (bundle.deleted) {
+								if (!localRec || !localRec.deleted) {
+									await db.putRawAttachmentRecord({
+										id: bid,
+										nodeId: bundle.nodeId,
+										metaEnvelope: await encryptJson(key, attMeta),
+										iv: '',
+										ciphertext: new ArrayBuffer(0),
+										updatedAt: bundle.updatedAt,
+										dirty: true,
+										deleted: true,
+									});
+									summary.pulledBlobs++;
+								}
+							} else if (!localRec || (!conflictInfo && bundle.updatedAt > localRec.updatedAt)) {
+								const plainBytes = await decryptBytes(oldKey, bundle.iv, base64ToBytes(bundle.ct).buffer);
+								await db.saveAttachment(key, attMeta, plainBytes, true);
+								summary.pulledBlobs++;
+							}
+							if (conflictInfo) {
+								await adapter.deleteFile(path).catch(() => {});
+								continue;
+							}
+						} else if (cid) {
+							const remoteBundle = JSON.parse(item.raw) as RemoteCalendarBundle;
+							const remoteItem = await decryptJson<CalendarItem>(oldKey, remoteBundle.envelope);
+							if (remoteItem.id !== cid || remoteItem.rev !== remoteBundle.rev) {
+								throw new RemoteIntegrityError(
+									`Integridad remota comprometida en evento de calendario ${cid}.`,
+								);
+							}
+							const localRec = await db.getAllRawCalendarRecords().then((list) => list.find((r) => r.id === cid));
+							if (!localRec) {
+								await db.saveCalendarItem(key, remoteItem, true);
+								summary.pulledCalendar = (summary.pulledCalendar ?? 0) + 1;
+							} else {
+								const localItem = await decryptJson<CalendarItem>(key, localRec.envelope);
+								if (
+									remoteItem.rev > localItem.rev ||
+									(remoteItem.rev === localItem.rev && remoteItem.updatedAt > localItem.updatedAt)
+								) {
+									await db.saveCalendarItem(key, remoteItem, true);
+									summary.pulledCalendar = (summary.pulledCalendar ?? 0) + 1;
+								}
+							}
+							if (conflictInfo) {
+								await adapter.deleteFile(path).catch(() => {});
+								continue;
+							}
+						}
+
+						if (!conflictInfo) {
+							updatedBaseline[path] = currentFingerprints[path];
+						}
+					} catch (err) {
+						if (isFatalSyncError(err)) throw err;
+						summary.skippedUnreadable = (summary.skippedUnreadable ?? 0) + 1;
+						summary.skippedFiles = [...(summary.skippedFiles ?? []), path];
+					}
+				}
+
+				if (workingPending) {
+					workingPending.baselineFingerprints = updatedBaseline;
+					await persistPending();
+				}
+
+				// Reload local records so merged remote items and any Conflictos copies are published under newKey!
+				[localMetaRecords, localBlobs, localCalRecords] = await Promise.all([
+					db.getAllRawNodeMetaRecords(),
+					db.getAllRawAttachmentRecords(),
+					db.getAllRawCalendarRecords(),
+				]);
 			}
 
 			const rotatedEtags: Record<string, string> = {};
 			for (const metaRec of localMetaRecords) {
+				const path = nodePath(metaRec.id);
 				const bodyRec = metaRec.purged ? undefined : await db.getRawNodeBodyRecord(metaRec.id);
 				const metaObj = await decryptJson<NodeMeta>(key, metaRec.envelope);
 				const bodyObj = bodyRec ? await decryptJson<NodeBody>(key, bodyRec.envelope) : null;
 				const effectiveRev = Math.max(metaObj.rev, bodyObj?.rev ?? 0);
+
+				if (alreadyPublishedWithNewKey.has(path) && !metaRec.dirty && !bodyRec?.dirty) {
+					syncedNodeRevs[metaRec.id] = effectiveRev;
+					continue;
+				}
+
 				let metaEnvelope = metaRec.envelope;
 				const wantPurged = Boolean(metaRec.purged);
 				if (effectiveRev !== metaObj.rev || Boolean(metaObj.purged) !== wantPurged) {
@@ -441,18 +841,19 @@ export async function syncVault(
 					metaObj.purged = wantPurged;
 					metaEnvelope = await encryptJson(key, metaObj);
 				}
+				const writeId = globalThis.crypto.randomUUID();
 				const bundle: RemoteNodeBundle = {
 					version: 1,
 					id: metaRec.id,
 					rev: effectiveRev,
-					writeId: globalThis.crypto.randomUUID(),
+					writeId,
 					updatedAt: Math.max(metaRec.updatedAt, bodyRec?.updatedAt ?? 0),
 					deleted: metaRec.deleted,
 					purged: wantPurged,
 					metaEnvelope,
 					bodyEnvelope: wantPurged ? null : (bodyRec?.envelope ?? null),
 				};
-				await adapter.putText(nodePath(metaRec.id), JSON.stringify(bundle));
+				await adapter.putText(path, JSON.stringify(bundle));
 				if (metaRec.dirty) {
 					await db.putRawNodeMetaRecord({ ...metaRec, envelope: metaEnvelope, dirty: false });
 				}
@@ -460,12 +861,19 @@ export async function syncVault(
 					await db.putRawNodeBodyRecord({ ...bodyRec, dirty: false });
 				}
 				syncedNodeRevs[metaRec.id] = effectiveRev;
-				if (bundle.writeId) syncedNodeWriteIds[metaRec.id] = bundle.writeId;
+				syncedNodeWriteIds[metaRec.id] = writeId;
+				if (workingPending) {
+					workingPending.publishedPaths[path] = { writeId, updatedAt: bundle.updatedAt };
+					await persistPending();
+				}
 				summary.pushedNodes++;
 			}
 
-			const localBlobsForPush = localBlobs;
-			for (const localRec of localBlobsForPush) {
+			for (const localRec of localBlobs) {
+				const path = blobPath(localRec.id);
+				if (alreadyPublishedWithNewKey.has(path) && !localRec.dirty) {
+					continue;
+				}
 				const bundle: RemoteAttachmentBundle = localRec.deleted
 					? {
 							version: 1,
@@ -487,16 +895,23 @@ export async function syncVault(
 							iv: localRec.iv,
 							ct: bytesToBase64(new Uint8Array(localRec.ciphertext)),
 						};
-				await adapter.putText(blobPath(localRec.id), JSON.stringify(bundle));
+				await adapter.putText(path, JSON.stringify(bundle));
 				if (localRec.dirty) {
 					await db.putRawAttachmentRecord({ ...localRec, dirty: false });
+				}
+				if (workingPending) {
+					workingPending.publishedPaths[path] = { updatedAt: localRec.updatedAt };
+					await persistPending();
 				}
 				summary.pushedBlobs++;
 			}
 
-			const localCalRecordsForPush = localCalRecords;
 			let pushedCalendar = 0;
-			for (const localRec of localCalRecordsForPush) {
+			for (const localRec of localCalRecords) {
+				const path = calendarPath(localRec.id);
+				if (alreadyPublishedWithNewKey.has(path) && !localRec.dirty) {
+					continue;
+				}
 				const localItem = await decryptJson<CalendarItem>(key, localRec.envelope);
 				const bundle: RemoteCalendarBundle = {
 					version: 1,
@@ -506,27 +921,36 @@ export async function syncVault(
 					deleted: localItem.deletedAt !== null,
 					envelope: localRec.envelope,
 				};
-				await adapter.putText(calendarPath(localRec.id), JSON.stringify(bundle));
+				await adapter.putText(path, JSON.stringify(bundle));
 				if (localRec.dirty) {
 					await db.markCalendarClean(localRec.id);
+				}
+				if (workingPending) {
+					workingPending.publishedPaths[path] = { updatedAt: localItem.updatedAt };
+					await persistPending();
 				}
 				pushedCalendar++;
 			}
 			if (pushedCalendar > 0) summary.pushedCalendar = pushedCalendar;
 
-			// Publish new vault.meta.json LAST so interrupted rotations safely retry on the next sync.
-			const rotatedRemoteMeta: VaultMeta = {
-				...localVaultMeta,
-				formatVersion: Math.max(
+			// Publish sanitized new vault.meta.json LAST so interrupted rotations safely resume on the next sync.
+			const rotatedRemoteMeta = sanitizeVaultMetaForRemote(
+				{ ...localVaultMeta, keyGeneration: localKeyGen },
+				Math.max(
 					localVaultMeta.formatVersion ?? 1,
 					remoteVault.formatVersion ?? 1,
 					CURRENT_VAULT_FORMAT_VERSION,
 				),
-				keyGeneration: localKeyGen,
-				protectedPinSalt: null,
-				protectedPinHash: null,
-			};
+			);
 			await adapter.putText(VAULT_META_PATH, JSON.stringify(rotatedRemoteMeta));
+
+			// Clear local pendingKeyRotation (including previousKeyEnvelope) only after vault.meta.json is published!
+			if (localVaultMeta.pendingKeyRotation) {
+				const finalizedLocal: VaultMeta = { ...localVaultMeta };
+				delete finalizedLocal.pendingKeyRotation;
+				await db.putVaultMeta(finalizedLocal);
+			}
+
 			await clearStagedUpTo(syncStartedAt);
 			return { summary, syncedNodeRevs, syncedNodeWriteIds, syncedFileEtags: rotatedEtags };
 		}
